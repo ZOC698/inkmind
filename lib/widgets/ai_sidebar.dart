@@ -1,5 +1,6 @@
+import 'dart:async';
 import 'dart:typed_data';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 import '../models/ai_mode.dart';
 import '../models/memory_item.dart';
@@ -15,6 +16,7 @@ class AiSidebar extends StatefulWidget {
   final int indexedPages;
   final Future<String> Function() onExtractCurrentPageText;
   final Future<Uint8List?> Function() onCapturePageSnapshot;
+  final VoidCallback? onMemoryUpdated;
 
   const AiSidebar({
     super.key,
@@ -25,6 +27,7 @@ class AiSidebar extends StatefulWidget {
     required this.indexedPages,
     required this.onExtractCurrentPageText,
     required this.onCapturePageSnapshot,
+    this.onMemoryUpdated,
   });
 
   @override
@@ -46,8 +49,10 @@ class _AiSidebarState extends State<AiSidebar> {
 
   bool _isStreaming = false;
   String _streamingBuffer = '';
+  String? _errorMessage;
   int _lastMemoryHits = 0;
   int _lastCrossPageHits = 0;
+  GeminiCancelToken? _cancelToken;
 
   @override
   void initState() {
@@ -59,6 +64,7 @@ class _AiSidebarState extends State<AiSidebar> {
   void didUpdateWidget(covariant AiSidebar oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.currentDoc?.id != widget.currentDoc?.id) {
+      _cancelGeneration();
       _loadHistory();
     }
   }
@@ -66,12 +72,20 @@ class _AiSidebarState extends State<AiSidebar> {
   Future<void> _loadHistory() async {
     final doc = widget.currentDoc;
     if (doc == null) {
-      setState(() => _messages = []);
+      if (mounted) {
+        setState(() {
+          _messages = [];
+          _errorMessage = null;
+        });
+      }
       return;
     }
     final list = await DatabaseService.instance.loadChatMessages(doc.id);
     if (mounted) {
-      setState(() => _messages = list);
+      setState(() {
+        _messages = list;
+        _errorMessage = null;
+      });
       _scrollToBottom();
     }
   }
@@ -88,26 +102,38 @@ class _AiSidebarState extends State<AiSidebar> {
     });
   }
 
+  void _cancelGeneration() {
+    _cancelToken?.cancel();
+  }
+
   Future<void> _pinAnswerToMemory(ChatMessage msg, MemoryScope scope) async {
     final docId = widget.currentDoc?.id ?? 'scratchpad';
     final projectId =
         widget.currentProject?.id ?? DatabaseService.defaultProjectId;
     final docTitle = widget.currentDoc?.title ?? '自由笔记';
 
-    await MemoryService.instance.saveMemoryEntry(
-      docId: docId,
-      projectId: projectId,
-      docTitle: docTitle,
-      pageNumber: msg.pageNumber,
-      content: msg.text,
-      sourceType: 'note_summary',
-      scope: scope,
-    );
-
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('已归档到「${scope.label}」长期记忆')),
+    try {
+      await MemoryService.instance.saveMemoryEntry(
+        docId: docId,
+        projectId: projectId,
+        docTitle: docTitle,
+        pageNumber: msg.pageNumber,
+        content: msg.text,
+        sourceType: 'note_summary',
+        scope: scope,
       );
+      widget.onMemoryUpdated?.call();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('已归档到「${scope.label}」长期记忆')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('归档记忆失败：$e')),
+        );
+      }
     }
   }
 
@@ -115,31 +141,51 @@ class _AiSidebarState extends State<AiSidebar> {
     final question = _inputController.text.trim();
     if (question.isEmpty || _isStreaming) return;
 
+    final config = await GeminiService.instance.loadConfig();
+    if (!config.isConfigured) {
+      if (mounted) {
+        setState(() {
+          _errorMessage = '请先点击右上角设置图标，填入你的 Gemini API Key。';
+        });
+      }
+      return;
+    }
+
     final docId = widget.currentDoc?.id ?? 'scratchpad';
     final projectId =
         widget.currentProject?.id ?? DatabaseService.defaultProjectId;
     final docTitle = widget.currentDoc?.title ?? '未打开文档';
+    final currentPage = widget.currentPage;
     _inputController.clear();
+
+    final cancelToken = GeminiCancelToken();
+    _cancelToken = cancelToken;
 
     final userMsg = ChatMessage(
       id: _uuid.v4(),
       docId: docId,
-      pageNumber: widget.currentPage,
+      pageNumber: currentPage,
       role: 'user',
       mode: _activeMode.name,
       text: question,
       createdAt: DateTime.now().millisecondsSinceEpoch,
     );
 
+    final historySnapshot = List<ChatMessage>.of(_messages);
+
     setState(() {
       _messages = [..._messages, userMsg];
       _isStreaming = true;
       _streamingBuffer = '';
+      _errorMessage = null;
       _lastMemoryHits = 0;
       _lastCrossPageHits = 0;
     });
     await DatabaseService.instance.insertChatMessage(userMsg);
     _scrollToBottom();
+
+    CrossPageBundle crossPages = const CrossPageBundle();
+    DualMemoryBundle dualMemories = const DualMemoryBundle();
 
     try {
       String? pageText;
@@ -149,17 +195,16 @@ class _AiSidebarState extends State<AiSidebar> {
         snapshot = await widget.onCapturePageSnapshot();
       }
 
-      CrossPageBundle crossPages = const CrossPageBundle();
       if (_crossPageLink && widget.currentDoc != null) {
         crossPages = await MemoryService.instance.retrieveCrossPageContext(
           docId: docId,
-          currentPage: widget.currentPage,
+          currentPage: currentPage,
           query: question,
           currentPageText: pageText,
         );
       }
 
-      final dualMemories = await MemoryService.instance.retrieveDualMemories(
+      dualMemories = await MemoryService.instance.retrieveDualMemories(
         query: question,
         docId: docId,
         projectId: projectId,
@@ -176,31 +221,40 @@ class _AiSidebarState extends State<AiSidebar> {
       final stream = GeminiService.instance.streamChat(
         userQuestion: question,
         mode: _activeMode,
-        recentHistory: _messages.take(_messages.length - 1).toList(),
+        recentHistory: historySnapshot,
         currentPageText: pageText,
-        currentPageNumber: widget.currentPage,
+        currentPageNumber: currentPage,
         totalPages: widget.totalPages,
         docTitle: docTitle,
         projectName: widget.currentProject?.name,
         pageSnapshotPng: snapshot,
         crossPageContext: crossPages,
         dualMemories: dualMemories,
+        cancelToken: cancelToken,
       );
 
       await for (final chunk in stream) {
-        if (!mounted) break;
+        if (!mounted || cancelToken.isCancelled) break;
         setState(() => _streamingBuffer += chunk);
         _scrollToBottom();
       }
 
-      final finalAnswer = _streamingBuffer.trim().isEmpty
-          ? '（未收到模型回复，请检查网络或 API Key）'
-          : _streamingBuffer;
+      final finalAnswer = _streamingBuffer.trim();
+      if (finalAnswer.isEmpty) {
+        if (mounted) {
+          setState(() {
+            _isStreaming = false;
+            _streamingBuffer = '';
+            _errorMessage = '未收到模型回复，请检查网络、模型 ID 或 API Key。';
+          });
+        }
+        return;
+      }
 
       final modelMsg = ChatMessage(
         id: _uuid.v4(),
         docId: docId,
-        pageNumber: widget.currentPage,
+        pageNumber: currentPage,
         role: 'model',
         mode: _activeMode.name,
         text: finalAnswer,
@@ -211,17 +265,24 @@ class _AiSidebarState extends State<AiSidebar> {
 
       await DatabaseService.instance.insertChatMessage(modelMsg);
 
-      if (!finalAnswer.startsWith('请求失败')) {
+      // Only persist successful answers into long-term memory when explicitly
+      // enabled in settings, avoiding memory pollution from casual turns or errors.
+      if (config.autoSaveQaToMemory) {
         final qaText =
             '问：$question\n答：${finalAnswer.length > 600 ? finalAnswer.substring(0, 600) : finalAnswer}';
-        MemoryService.instance.saveMemoryEntry(
-          docId: docId,
-          projectId: projectId,
-          docTitle: docTitle,
-          pageNumber: widget.currentPage,
-          content: qaText,
-          sourceType: 'chat_qa',
-          scope: MemoryScope.project,
+        unawaited(
+          MemoryService.instance
+              .saveMemoryEntry(
+                docId: docId,
+                projectId: projectId,
+                docTitle: docTitle,
+                pageNumber: currentPage,
+                content: qaText,
+                sourceType: 'chat_qa',
+                scope: MemoryScope.project,
+              )
+              .then((_) => widget.onMemoryUpdated?.call())
+              .catchError((_) {}),
         );
       }
 
@@ -233,21 +294,81 @@ class _AiSidebarState extends State<AiSidebar> {
         });
         _scrollToBottom();
       }
+    } on GeminiApiException catch (e) {
+      await _handleStreamFailure(
+        error: e,
+        docId: docId,
+        currentPage: currentPage,
+        dualMemories: dualMemories,
+        crossPages: crossPages,
+      );
     } catch (e) {
       if (mounted) {
         setState(() {
           _isStreaming = false;
           _streamingBuffer = '';
+          _errorMessage = 'AI 对话出错：$e';
         });
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('AI 对话出错：$e')),
-        );
       }
+    } finally {
+      if (identical(_cancelToken, cancelToken)) {
+        _cancelToken = null;
+      }
+    }
+  }
+
+  Future<void> _handleStreamFailure({
+    required GeminiApiException error,
+    required String docId,
+    required int currentPage,
+    required DualMemoryBundle dualMemories,
+    required CrossPageBundle crossPages,
+  }) async {
+    if (error.code == GeminiErrorCode.cancelled) {
+      final partial = _streamingBuffer.trim();
+      if (partial.isNotEmpty) {
+        final partialMsg = ChatMessage(
+          id: _uuid.v4(),
+          docId: docId,
+          pageNumber: currentPage,
+          role: 'model',
+          mode: _activeMode.name,
+          text: '$partial\n\n（已停止生成）',
+          memoryHitCount: dualMemories.totalHits,
+          crossPageHitCount: crossPages.totalLinkedPages,
+          createdAt: DateTime.now().millisecondsSinceEpoch,
+        );
+        await DatabaseService.instance.insertChatMessage(partialMsg);
+        if (mounted) {
+          setState(() {
+            _messages = [..._messages, partialMsg];
+            _streamingBuffer = '';
+            _isStreaming = false;
+          });
+          _scrollToBottom();
+        }
+      } else if (mounted) {
+        setState(() {
+          _streamingBuffer = '';
+          _isStreaming = false;
+        });
+      }
+      return;
+    }
+
+    // Never persist API/network error text into long-term memory or chat context.
+    if (mounted) {
+      setState(() {
+        _streamingBuffer = '';
+        _isStreaming = false;
+        _errorMessage = error.message;
+      });
     }
   }
 
   @override
   void dispose() {
+    _cancelToken?.cancel();
     _inputController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -293,7 +414,10 @@ class _AiSidebarState extends State<AiSidebar> {
                 return Padding(
                   padding: const EdgeInsets.only(right: 6),
                   child: ChoiceChip(
-                    label: Text(mode.label, style: const TextStyle(fontSize: 12)),
+                    label: Text(
+                      mode.label,
+                      style: const TextStyle(fontSize: 12),
+                    ),
                     selected: _activeMode == mode,
                     onSelected: (_) => setState(() => _activeMode = mode),
                     visualDensity: VisualDensity.compact,
@@ -341,7 +465,9 @@ class _AiSidebarState extends State<AiSidebar> {
                 if (_isStreaming && index == _messages.length) {
                   return _MessageBubble(
                     isUser: false,
-                    text: _streamingBuffer.isEmpty ? '正在看屏与跨页思考...' : _streamingBuffer,
+                    text: _streamingBuffer.isEmpty
+                        ? '正在看屏与跨页思考...'
+                        : _streamingBuffer,
                     memoryHits: _lastMemoryHits,
                     crossPageHits: _lastCrossPageHits,
                   );
@@ -359,6 +485,36 @@ class _AiSidebarState extends State<AiSidebar> {
               },
             ),
           ),
+          if (_errorMessage != null)
+            Container(
+              width: double.infinity,
+              margin: const EdgeInsets.fromLTRB(10, 0, 10, 4),
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              decoration: BoxDecoration(
+                color: cs.errorContainer,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Row(
+                children: [
+                  Icon(Icons.error_outline, size: 16, color: cs.onErrorContainer),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _errorMessage!,
+                      style: TextStyle(
+                        fontSize: 12,
+                        color: cs.onErrorContainer,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close, size: 16, color: cs.onErrorContainer),
+                    visualDensity: VisualDensity.compact,
+                    onPressed: () => setState(() => _errorMessage = null),
+                  ),
+                ],
+              ),
+            ),
           Padding(
             padding: const EdgeInsets.all(10),
             child: Row(
@@ -380,16 +536,18 @@ class _AiSidebarState extends State<AiSidebar> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                IconButton.filled(
-                  onPressed: _isStreaming ? null : _sendQuestion,
-                  icon: _isStreaming
-                      ? const SizedBox(
-                          width: 16,
-                          height: 16,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.send_rounded),
-                ),
+                if (_isStreaming)
+                  IconButton.filledTonal(
+                    tooltip: '停止生成',
+                    onPressed: _cancelGeneration,
+                    icon: const Icon(Icons.stop_rounded),
+                  )
+                else
+                  IconButton.filled(
+                    tooltip: '发送提问',
+                    onPressed: _sendQuestion,
+                    icon: const Icon(Icons.send_rounded),
+                  ),
               ],
             ),
           ),
