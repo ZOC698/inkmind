@@ -760,7 +760,7 @@ void main() {
       final store = MemorySecretStore();
       GeminiService.instance.configureForTest(secretStore: store);
 
-      expect(
+      await expectLater(
         () => GeminiService.instance
             .streamChat(
               userQuestion: 'hello',
@@ -780,7 +780,7 @@ void main() {
         clientFactory: () => MockClient((_) async => http.Response('err', 503)),
       );
 
-      expect(
+      await expectLater(
         () => GeminiService.instance
             .streamChat(
               userQuestion: 'hello',
@@ -797,7 +797,7 @@ void main() {
 
       // Cancelled token throws GeminiErrorCode.cancelled immediately.
       final token = GeminiCancelToken()..cancel();
-      expect(
+      await expectLater(
         () => GeminiService.instance
             .streamChat(
               userQuestion: 'hello',
