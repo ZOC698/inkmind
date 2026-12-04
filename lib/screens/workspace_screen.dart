@@ -1,17 +1,19 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
-import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:uuid/uuid.dart';
 import '../models/ai_mode.dart';
 import '../models/memory_item.dart';
 import '../models/stroke.dart';
 import '../services/database_service.dart';
+import '../services/document_library_service.dart';
 import '../services/gemini_service.dart';
 import '../services/memory_service.dart';
+import '../services/page_stroke_manager.dart';
 import '../widgets/ai_sidebar.dart';
 import '../widgets/ink_overlay.dart';
 
@@ -22,15 +24,19 @@ class WorkspaceScreen extends StatefulWidget {
   State<WorkspaceScreen> createState() => _WorkspaceScreenState();
 }
 
-class _WorkspaceScreenState extends State<WorkspaceScreen> {
+class _WorkspaceScreenState extends State<WorkspaceScreen>
+    with WidgetsBindingObserver {
   static const _uuid = Uuid();
 
   final PdfViewerController _pdfController = PdfViewerController();
   final GlobalKey _viewerBoundaryKey = GlobalKey();
+  late final PageStrokeManager _strokeManager;
 
   List<ProjectSpace> _projects = [];
+  List<PdfDocumentRecord> _recentDocs = [];
   ProjectSpace? _currentProject;
   PdfDocumentRecord? _currentDoc;
+  String? _currentPdfPath;
   PdfDocument? _loadedPdfDoc;
 
   int _currentPage = 1;
@@ -46,10 +52,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   bool _stylusOnlyMode = InkOverlay.defaultStylusOnly;
   bool _showAiSidebar = true;
   bool _isIndexingPage = false;
-
-  // Per-page stroke cache + undo history
-  final Map<int, List<InkStroke>> _pageStrokes = {};
-  final Map<int, List<List<InkStroke>>> _undoStack = {};
+  bool _isImportingPdf = false;
 
   static const _palette = [
     Color(0xFF1E293B),
@@ -68,15 +71,41 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _strokeManager = PageStrokeManager(
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
     _loadInitialState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden) {
+      unawaited(_strokeManager.flushAll());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_strokeManager.flushAll());
+    _strokeManager.dispose();
+    super.dispose();
   }
 
   Future<void> _loadInitialState() async {
     final projects = await DatabaseService.instance.getProjects();
+    final recentDocs = await DatabaseService.instance.getRecentDocuments();
     final count = await DatabaseService.instance.countMemoryChunks();
     if (mounted) {
       setState(() {
         _projects = projects;
+        _recentDocs = recentDocs;
         _currentProject = projects.isNotEmpty ? projects.first : null;
         _memoryCount = count;
       });
@@ -86,6 +115,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   Future<void> _refreshMemoryCount() async {
     final count = await DatabaseService.instance.countMemoryChunks();
     if (mounted) setState(() => _memoryCount = count);
+  }
+
+  Future<void> _refreshRecentDocs() async {
+    final docs = await DatabaseService.instance.getRecentDocuments();
+    if (mounted) setState(() => _recentDocs = docs);
   }
 
   Future<void> _createProjectDialog() async {
@@ -114,6 +148,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         ],
       ),
     );
+    ctrl.dispose();
     if (name == null || name.isEmpty) return;
 
     final created = await DatabaseService.instance.createProject(
@@ -126,43 +161,204 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         _currentDoc!.id,
         created.id,
       );
+      _currentDoc = _currentDoc!.copyWith(projectId: created.id);
     }
+    await _refreshRecentDocs();
     if (mounted) {
       setState(() {
         _projects = projects;
         _currentProject = created;
       });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            _currentDoc != null
+                ? '已新建项目「${created.name}」并将当前文档移入该项目'
+                : '已新建项目「${created.name}」',
+          ),
+        ),
+      );
     }
   }
 
   Future<void> _pickPdf() async {
-    final result = await FilePicker.platform.pickFiles(
+    if (_isImportingPdf) return;
+    final picked = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: ['pdf'],
     );
-    final path = result?.files.single.path;
-    if (path == null) return;
+    if (picked == null) return;
 
-    final projectId =
-        _currentProject?.id ?? DatabaseService.defaultProjectId;
-    final record = await DatabaseService.instance.upsertDocument(
-      id: _uuid.v4(),
-      projectId: projectId,
-      title: p.basename(path),
-      filePath: path,
-    );
+    setState(() => _isImportingPdf = true);
+    try {
+      final projectId =
+          _currentProject?.id ?? DatabaseService.defaultProjectId;
+      final imported = await DocumentLibraryService.instance.importFromByteStream(
+        byteStream: picked.readAsByteStream(),
+        displayTitle: picked.name,
+        projectId: projectId,
+        legacySourcePath: picked.path,
+      );
 
+      await _openDocumentRecord(
+        imported.record,
+        resolvedPathOverride: imported.resolvedPath,
+      );
+
+      if (mounted && imported.existedInLibrary) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已匹配书库中的已有文档，笔记与记忆已恢复：${imported.record.title}'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('导入 PDF 失败：$e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isImportingPdf = false);
+    }
+  }
+
+  Future<void> _openDocumentRecord(
+    PdfDocumentRecord record, {
+    String? resolvedPathOverride,
+  }) async {
+    final resolvedPath = resolvedPathOverride ??
+        await DocumentLibraryService.instance.resolveDocumentPath(record);
+
+    if (resolvedPath == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '找不到文件「${record.title}」，请点击「打开 PDF」重新导入原文件（内容一致会自动恢复全部笔记）',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    await _strokeManager.setDocument(record.id);
     final alreadyIndexed =
         await DatabaseService.instance.countIndexedDocumentPages(record.id);
+    final targetPage = record.lastPage < 1 ? 1 : record.lastPage;
+    unawaited(_strokeManager.ensurePageLoaded(targetPage));
 
+    final matchingProject = _projects.cast<ProjectSpace?>().firstWhere(
+          (proj) => proj?.id == record.projectId,
+          orElse: () => _currentProject,
+        );
+
+    await _refreshRecentDocs();
+    if (!mounted) return;
     setState(() {
       _currentDoc = record;
-      _currentPage = record.lastPage;
+      _currentPdfPath = resolvedPath;
+      _loadedPdfDoc = null;
+      _currentProject = matchingProject;
+      _currentPage = targetPage;
       _totalPages = record.totalPages;
       _indexedPages = alreadyIndexed;
-      _pageStrokes.clear();
-      _undoStack.clear();
     });
+  }
+
+  Future<void> _showRecentDocumentsSheet() async {
+    await _refreshRecentDocs();
+    if (!mounted) return;
+
+    final projectNames = {
+      for (final proj in _projects) proj.id: proj.name,
+    };
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (ctx) => SafeArea(
+        child: SizedBox(
+          height: MediaQuery.of(ctx).size.height * 0.65,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 14, 12, 8),
+                child: Row(
+                  children: [
+                    const Icon(Icons.library_books_outlined, size: 20),
+                    const SizedBox(width: 8),
+                    const Expanded(
+                      child: Text(
+                        '最近文档与本地书库',
+                        style: TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                    FilledButton.tonalIcon(
+                      onPressed: () {
+                        Navigator.pop(ctx);
+                        _pickPdf();
+                      },
+                      icon: const Icon(Icons.add, size: 18),
+                      label: const Text('导入 PDF'),
+                    ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: _recentDocs.isEmpty
+                    ? const Center(child: Text('暂无已导入文档，点击右上角导入本地 PDF'))
+                    : ListView.separated(
+                        itemCount: _recentDocs.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (_, index) {
+                          final doc = _recentDocs[index];
+                          final isCurrent = doc.id == _currentDoc?.id;
+                          final projName =
+                              projectNames[doc.projectId] ?? '默认项目';
+                          final pageInfo = doc.totalPages > 0
+                              ? '第 ${doc.lastPage}/${doc.totalPages} 页'
+                              : '第 ${doc.lastPage} 页';
+                          return ListTile(
+                            leading: Icon(
+                              Icons.picture_as_pdf_outlined,
+                              color: isCurrent
+                                  ? Theme.of(context).colorScheme.primary
+                                  : null,
+                            ),
+                            title: Text(
+                              doc.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text('$projName · $pageInfo'),
+                            trailing: isCurrent
+                                ? const Chip(
+                                    label: Text(
+                                      '当前',
+                                      style: TextStyle(fontSize: 11),
+                                    ),
+                                    visualDensity: VisualDensity.compact,
+                                  )
+                                : null,
+                            onTap: () {
+                              Navigator.pop(ctx);
+                              _openDocumentRecord(doc);
+                            },
+                          );
+                        },
+                      ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _indexWholeDocumentInBackground(
@@ -212,46 +408,6 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         await Future<void>.delayed(const Duration(milliseconds: 12));
       }
     }
-  }
-
-  Future<void> _ensurePageStrokesLoaded(int pageNumber) async {
-    final doc = _currentDoc;
-    if (doc == null || _pageStrokes.containsKey(pageNumber)) return;
-    final loaded = await DatabaseService.instance.loadPageStrokes(
-      doc.id,
-      pageNumber,
-    );
-    if (mounted) {
-      setState(() {
-        _pageStrokes[pageNumber] = loaded;
-      });
-    }
-  }
-
-  void _updatePageStrokes(int pageNumber, List<InkStroke> updated) {
-    final doc = _currentDoc;
-    if (doc == null) return;
-    final prev = _pageStrokes[pageNumber] ?? const [];
-    _undoStack.putIfAbsent(pageNumber, () => []).add(List.of(prev));
-    if (_undoStack[pageNumber]!.length > 40) {
-      _undoStack[pageNumber]!.removeAt(0);
-    }
-
-    setState(() {
-      _pageStrokes[pageNumber] = updated;
-    });
-    DatabaseService.instance.savePageStrokes(doc.id, pageNumber, updated);
-  }
-
-  void _undoCurrentPage() {
-    final doc = _currentDoc;
-    final stack = _undoStack[_currentPage];
-    if (doc == null || stack == null || stack.isEmpty) return;
-    final previous = stack.removeLast();
-    setState(() {
-      _pageStrokes[_currentPage] = previous;
-    });
-    DatabaseService.instance.savePageStrokes(doc.id, _currentPage, previous);
   }
 
   Future<String> _extractCurrentPageText() async {
@@ -309,6 +465,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           SnackBar(content: Text('已将第 $_currentPage 页写入项目记忆（新增 $count 条切片）')),
         );
       }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('写入记忆失败：$e')),
+        );
+      }
     } finally {
       if (mounted) setState(() => _isIndexingPage = false);
     }
@@ -319,87 +481,170 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final keyCtrl = TextEditingController(text: current.apiKey);
     final modelCtrl = TextEditingController(text: current.chatModel);
     final baseCtrl = TextEditingController(text: current.baseUrl);
+    bool autoSaveQa = current.autoSaveQaToMemory;
 
-    if (!mounted) return;
+    if (!mounted) {
+      keyCtrl.dispose();
+      modelCtrl.dispose();
+      baseCtrl.dispose();
+      return;
+    }
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('AI 与记忆设置'),
-        content: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: keyCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'Gemini API Key (BYOK)',
-                  hintText: 'AIza...',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: const Text('AI 与记忆设置'),
+          content: SizedBox(
+            width: 420,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                TextField(
+                  controller: keyCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Gemini API Key (BYOK，安全加密存储)',
+                    hintText: 'AIza...',
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: modelCtrl,
-                decoration: const InputDecoration(
-                  labelText: '对话模型 ID',
-                  hintText: 'gemini-2.5-flash',
+                const SizedBox(height: 12),
+                TextField(
+                  controller: modelCtrl,
+                  decoration: const InputDecoration(
+                    labelText: '对话模型 ID',
+                    hintText: GeminiConfig.defaultChatModel,
+                  ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: baseCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'API Base URL（可选代理）',
+                const SizedBox(height: 12),
+                TextField(
+                  controller: baseCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'API Base URL（可选代理）',
+                  ),
                 ),
-              ),
-            ],
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text(
+                    '自动沉淀问答到项目记忆',
+                    style: TextStyle(fontSize: 14),
+                  ),
+                  subtitle: const Text(
+                    '关闭时仅在你点击书签归档后写入长期记忆，避免低价值对话稀释检索',
+                    style: TextStyle(fontSize: 12),
+                  ),
+                  value: autoSaveQa,
+                  onChanged: (v) => setDialogState(() => autoSaveQa = v),
+                ),
+              ],
+            ),
           ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('取消'),
+            ),
+            FilledButton(
+              onPressed: () async {
+                await GeminiService.instance.saveConfig(
+                  apiKey: keyCtrl.text,
+                  chatModel: modelCtrl.text.isEmpty
+                      ? GeminiConfig.defaultChatModel
+                      : modelCtrl.text,
+                  baseUrl: baseCtrl.text,
+                  autoSaveQaToMemory: autoSaveQa,
+                );
+                if (ctx.mounted) Navigator.pop(ctx);
+              },
+              child: const Text('保存'),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () async {
-              await GeminiService.instance.saveConfig(
-                apiKey: keyCtrl.text,
-                chatModel: modelCtrl.text.isEmpty
-                    ? 'gemini-2.5-flash'
-                    : modelCtrl.text,
-                baseUrl: baseCtrl.text,
-              );
-              if (ctx.mounted) Navigator.pop(ctx);
-            },
-            child: const Text('保存'),
-          ),
-        ],
       ),
     );
+    keyCtrl.dispose();
+    modelCtrl.dispose();
+    baseCtrl.dispose();
   }
 
   Widget _buildPdfCanvas() {
     final doc = _currentDoc;
-    if (doc == null) {
+    final pdfPath = _currentPdfPath;
+    if (doc == null || pdfPath == null) {
       return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.picture_as_pdf_outlined,
-              size: 64,
-              color: Theme.of(context).colorScheme.primary,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 460),
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(
+                  Icons.picture_as_pdf_outlined,
+                  size: 64,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  '导入本地 PDF 到安全书库，Apple Pencil 直接书写，手指自然滚页缩放',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 16),
+                FilledButton.icon(
+                  onPressed: _isImportingPdf ? null : _pickPdf,
+                  icon: _isImportingPdf
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.folder_open),
+                  label: Text(_isImportingPdf ? '正在导入...' : '导入 / 打开 PDF 文件'),
+                ),
+                if (_recentDocs.isNotEmpty) ...[
+                  const SizedBox(height: 24),
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '最近文档',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  ConstrainedBox(
+                    constraints: const BoxConstraints(maxHeight: 240),
+                    child: Card(
+                      margin: EdgeInsets.zero,
+                      child: ListView.separated(
+                        shrinkWrap: true,
+                        itemCount: _recentDocs.length > 6
+                            ? 6
+                            : _recentDocs.length,
+                        separatorBuilder: (_, _) => const Divider(height: 1),
+                        itemBuilder: (_, index) {
+                          final item = _recentDocs[index];
+                          final pageInfo = item.totalPages > 0
+                              ? '第 ${item.lastPage}/${item.totalPages} 页'
+                              : '第 ${item.lastPage} 页';
+                          return ListTile(
+                            dense: true,
+                            leading: const Icon(Icons.description_outlined),
+                            title: Text(
+                              item.title,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                            subtitle: Text(pageInfo),
+                            onTap: () => _openDocumentRecord(item),
+                          );
+                        },
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
-            const SizedBox(height: 12),
-            const Text('打开本地 PDF，Apple Pencil 直接书写，手指自然滚页缩放'),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              onPressed: _pickPdf,
-              icon: const Icon(Icons.folder_open),
-              label: const Text('打开 PDF 文件'),
-            ),
-          ],
+          ),
         ),
       );
     }
@@ -407,8 +652,10 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     return RepaintBoundary(
       key: _viewerBoundaryKey,
       child: PdfViewer.file(
-        doc.filePath,
+        pdfPath,
+        key: ValueKey('pdf_${doc.id}'),
         controller: _pdfController,
+        initialPageNumber: doc.lastPage < 1 ? 1 : doc.lastPage,
         params: PdfViewerParams(
           onDocumentChanged: (pdfDoc) {
             _loadedPdfDoc = pdfDoc;
@@ -419,22 +666,22 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           onPageChanged: (pageNumber) {
             if (pageNumber == null) return;
             setState(() => _currentPage = pageNumber);
-            DatabaseService.instance.updateLastPage(doc.id, pageNumber);
-            _ensurePageStrokesLoaded(pageNumber);
+            unawaited(DatabaseService.instance.updateLastPage(doc.id, pageNumber));
+            unawaited(_strokeManager.ensurePageLoaded(pageNumber));
           },
           pageOverlaysBuilder: (context, pageRect, page) {
-            _ensurePageStrokesLoaded(page.pageNumber);
+            unawaited(_strokeManager.ensurePageLoaded(page.pageNumber));
             return [
               Positioned.fill(
                 child: InkOverlay(
-                  key: ValueKey('ink_${doc.id}_${page.pageNumber}_$_stylusOnlyMode'),
-                  strokes: _pageStrokes[page.pageNumber] ?? const [],
+                  key: ValueKey('ink_${doc.id}_${page.pageNumber}'),
+                  strokes: _strokeManager.strokesForPage(page.pageNumber),
                   activeTool: _activeTool,
                   activeColor: _activeColor,
                   strokeWidthRatio: _strokeWidthRatio,
                   stylusOnlyMode: _stylusOnlyMode,
                   onStrokesChanged: (updated) =>
-                      _updatePageStrokes(page.pageNumber, updated),
+                      _strokeManager.updatePageStrokes(page.pageNumber, updated),
                 ),
               ),
             ];
@@ -468,8 +715,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                     _currentDoc!.id,
                     selected.id,
                   );
+                  _currentDoc = _currentDoc!.copyWith(projectId: selected.id);
                 }
-                setState(() => _currentProject = selected);
+                await _refreshRecentDocs();
+                if (mounted) {
+                  setState(() => _currentProject = selected);
+                }
               },
               itemBuilder: (_) => [
                 for (final proj in _projects)
@@ -512,9 +763,20 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         ),
         actions: [
           IconButton(
-            tooltip: '打开 PDF',
-            onPressed: _pickPdf,
-            icon: const Icon(Icons.folder_open_outlined),
+            tooltip: '最近文档与书库',
+            onPressed: _showRecentDocumentsSheet,
+            icon: const Icon(Icons.library_books_outlined),
+          ),
+          IconButton(
+            tooltip: '导入 / 打开 PDF',
+            onPressed: _isImportingPdf ? null : _pickPdf,
+            icon: _isImportingPdf
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.folder_open_outlined),
           ),
           IconButton(
             tooltip: '将当前页写入项目记忆（共 $_memoryCount 条记忆）',
@@ -548,6 +810,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       indexedPages: _indexedPages,
                       onExtractCurrentPageText: _extractCurrentPageText,
                       onCapturePageSnapshot: _captureViewerSnapshot,
+                      onMemoryUpdated: _refreshMemoryCount,
                     ),
                   ),
                 );
@@ -580,6 +843,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       indexedPages: _indexedPages,
                       onExtractCurrentPageText: _extractCurrentPageText,
                       onCapturePageSnapshot: _captureViewerSnapshot,
+                      onMemoryUpdated: _refreshMemoryCount,
                     ),
                   ),
               ],
@@ -592,6 +856,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
   Widget _buildToolbar() {
     final cs = Theme.of(context).colorScheme;
+    final canUndo = _strokeManager.canUndo(_currentPage);
+    final canRedo = _strokeManager.canRedo(_currentPage);
+
     return Container(
       height: 52,
       padding: const EdgeInsets.symmetric(horizontal: 10),
@@ -647,8 +914,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           ),
           IconButton(
             tooltip: '撤销上一笔',
-            onPressed: _undoCurrentPage,
+            onPressed: canUndo ? () => _strokeManager.undo(_currentPage) : null,
             icon: const Icon(Icons.undo_rounded),
+          ),
+          IconButton(
+            tooltip: '重做',
+            onPressed: canRedo ? () => _strokeManager.redo(_currentPage) : null,
+            icon: const Icon(Icons.redo_rounded),
           ),
         ],
       ),

@@ -1,15 +1,17 @@
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
-import 'package:sqflite/sqflite.dart';
+import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import '../models/ai_mode.dart';
 import '../models/layer.dart';
 import '../models/memory_item.dart';
 import '../models/stroke.dart';
+import 'search_tokenizer.dart';
 
 class DatabaseService {
   DatabaseService._();
   static final DatabaseService instance = DatabaseService._();
 
+  static const int currentSchemaVersion = 3;
   static const defaultProjectId = 'default_project';
   static const defaultVectorLayerId = 'default_vector';
 
@@ -33,106 +35,193 @@ class DatabaseService {
       dbPath = p.join(dir.path, 'inkmind_v2.db');
     }
 
-    _db = await openDatabase(
+    _db = await databaseFactoryFfi.openDatabase(
       dbPath,
-      version: 2,
-      onCreate: (db, version) async {
-        await db.execute('''
-          CREATE TABLE projects (
-            id TEXT PRIMARY KEY,
-            name TEXT NOT NULL,
-            description TEXT NOT NULL DEFAULT '',
-            created_at INTEGER NOT NULL
-          )
-        ''');
-
-        await db.insert('projects', {
-          'id': defaultProjectId,
-          'name': '默认项目',
-          'description': '通用学习与研究空间',
-          'created_at': DateTime.now().millisecondsSinceEpoch,
-        });
-
-        await db.execute('''
-          CREATE TABLE documents (
-            id TEXT PRIMARY KEY,
-            project_id TEXT NOT NULL DEFAULT '$defaultProjectId',
-            title TEXT NOT NULL,
-            file_path TEXT NOT NULL UNIQUE,
-            last_page INTEGER NOT NULL DEFAULT 1,
-            total_pages INTEGER NOT NULL DEFAULT 0,
-            indexed_pages INTEGER NOT NULL DEFAULT 0,
-            updated_at INTEGER NOT NULL
-          )
-        ''');
-
-        await db.execute('''
-          CREATE TABLE page_layers (
-            doc_id TEXT NOT NULL,
-            page_number INTEGER NOT NULL,
-            layers_json TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (doc_id, page_number)
-          )
-        ''');
-
-        await db.execute('''
-          CREATE TABLE document_pages (
-            doc_id TEXT NOT NULL,
-            page_number INTEGER NOT NULL,
-            content TEXT NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (doc_id, page_number)
-          )
-        ''');
-
-        await db.execute('''
-          CREATE VIRTUAL TABLE document_pages_fts USING fts5(
-            doc_id UNINDEXED,
-            page_number UNINDEXED,
-            content,
-            tokenize='unicode61'
-          )
-        ''');
-
-        await db.execute('''
-          CREATE TABLE memory_chunks (
-            id TEXT PRIMARY KEY,
-            scope_type TEXT NOT NULL DEFAULT 'document',
-            scope_id TEXT NOT NULL,
-            doc_id TEXT NOT NULL,
-            doc_title TEXT NOT NULL,
-            page_number INTEGER NOT NULL,
-            source_type TEXT NOT NULL,
-            content TEXT NOT NULL,
-            embedding_json TEXT,
-            created_at INTEGER NOT NULL
-          )
-        ''');
-
-        await db.execute('''
-          CREATE VIRTUAL TABLE memory_chunks_fts USING fts5(
-            chunk_id UNINDEXED,
-            content,
-            tokenize='unicode61'
-          )
-        ''');
-
-        await db.execute('''
-          CREATE TABLE chat_messages (
-            id TEXT PRIMARY KEY,
-            doc_id TEXT NOT NULL,
-            page_number INTEGER NOT NULL,
-            role TEXT NOT NULL,
-            mode TEXT NOT NULL DEFAULT 'study',
-            text TEXT NOT NULL,
-            memory_hit_count INTEGER NOT NULL DEFAULT 0,
-            cross_page_hit_count INTEGER NOT NULL DEFAULT 0,
-            created_at INTEGER NOT NULL
-          )
-        ''');
-      },
+      options: OpenDatabaseOptions(
+        version: currentSchemaVersion,
+        onCreate: _onCreate,
+        onUpgrade: _onUpgrade,
+      ),
     );
+  }
+
+  Future<void> _onCreate(Database db, int version) async {
+    await db.execute('''
+      CREATE TABLE projects (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        created_at INTEGER NOT NULL
+      )
+    ''');
+
+    await db.insert('projects', {
+      'id': defaultProjectId,
+      'name': '默认项目',
+      'description': '通用学习与研究空间',
+      'created_at': DateTime.now().millisecondsSinceEpoch,
+    });
+
+    await db.execute('''
+      CREATE TABLE documents (
+        id TEXT PRIMARY KEY,
+        project_id TEXT NOT NULL DEFAULT '$defaultProjectId',
+        title TEXT NOT NULL,
+        file_path TEXT NOT NULL UNIQUE,
+        content_hash TEXT,
+        relative_path TEXT,
+        last_page INTEGER NOT NULL DEFAULT 1,
+        total_pages INTEGER NOT NULL DEFAULT 0,
+        indexed_pages INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE UNIQUE INDEX idx_documents_content_hash
+      ON documents(content_hash)
+      WHERE content_hash IS NOT NULL
+    ''');
+
+    await db.execute('''
+      CREATE TABLE page_layers (
+        doc_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        layers_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (doc_id, page_number)
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE document_pages (
+        doc_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        content TEXT NOT NULL,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (doc_id, page_number)
+      )
+    ''');
+
+    await db.execute('''
+      CREATE VIRTUAL TABLE document_pages_fts USING fts5(
+        doc_id UNINDEXED,
+        page_number UNINDEXED,
+        content,
+        tokenize='unicode61'
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE memory_chunks (
+        id TEXT PRIMARY KEY,
+        scope_type TEXT NOT NULL DEFAULT 'document',
+        scope_id TEXT NOT NULL,
+        doc_id TEXT NOT NULL,
+        doc_title TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        source_type TEXT NOT NULL,
+        content TEXT NOT NULL,
+        embedding_json TEXT,
+        created_at INTEGER NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_memory_chunks_scope
+      ON memory_chunks(scope_type, scope_id, created_at DESC)
+    ''');
+
+    await db.execute('''
+      CREATE VIRTUAL TABLE memory_chunks_fts USING fts5(
+        chunk_id UNINDEXED,
+        content,
+        tokenize='unicode61'
+      )
+    ''');
+
+    await db.execute('''
+      CREATE TABLE chat_messages (
+        id TEXT PRIMARY KEY,
+        doc_id TEXT NOT NULL,
+        page_number INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        mode TEXT NOT NULL DEFAULT 'study',
+        text TEXT NOT NULL,
+        memory_hit_count INTEGER NOT NULL DEFAULT 0,
+        cross_page_hit_count INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+      )
+    ''');
+
+    await db.execute('''
+      CREATE INDEX idx_chat_messages_doc_created
+      ON chat_messages(doc_id, created_at ASC)
+    ''');
+  }
+
+  Future<void> _onUpgrade(Database db, int oldVersion, int newVersion) async {
+    if (oldVersion < 3) {
+      await _migrateV2ToV3(db);
+    }
+  }
+
+  /// v2 -> v3:
+  /// 1. Adds `content_hash` and `relative_path` to `documents` for sandbox-safe
+  ///    document identity across iPadOS container UUID changes.
+  /// 2. Adds query indexes on `memory_chunks` and `chat_messages`.
+  /// 3. Rebuilds FTS5 tables with CJK-aware bigram tokenization.
+  Future<void> _migrateV2ToV3(Database db) async {
+    final columns = await db.rawQuery('PRAGMA table_info(documents)');
+    final colNames = columns.map((r) => r['name'] as String).toSet();
+
+    if (!colNames.contains('content_hash')) {
+      await db.execute('ALTER TABLE documents ADD COLUMN content_hash TEXT');
+    }
+    if (!colNames.contains('relative_path')) {
+      await db.execute('ALTER TABLE documents ADD COLUMN relative_path TEXT');
+    }
+
+    await db.execute('''
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_documents_content_hash
+      ON documents(content_hash)
+      WHERE content_hash IS NOT NULL
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_memory_chunks_scope
+      ON memory_chunks(scope_type, scope_id, created_at DESC)
+    ''');
+    await db.execute('''
+      CREATE INDEX IF NOT EXISTS idx_chat_messages_doc_created
+      ON chat_messages(doc_id, created_at ASC)
+    ''');
+
+    // Rebuild document_pages_fts with SearchTokenizer.
+    await db.execute('DELETE FROM document_pages_fts');
+    final pages = await db.query('document_pages');
+    for (final row in pages) {
+      final raw = row['content'] as String? ?? '';
+      final indexed = SearchTokenizer.toIndexText(raw);
+      if (indexed.isEmpty) continue;
+      await db.insert('document_pages_fts', {
+        'doc_id': row['doc_id'],
+        'page_number': row['page_number'],
+        'content': indexed,
+      });
+    }
+
+    // Rebuild memory_chunks_fts with SearchTokenizer.
+    await db.execute('DELETE FROM memory_chunks_fts');
+    final chunks = await db.query('memory_chunks', columns: ['id', 'content']);
+    for (final row in chunks) {
+      final raw = row['content'] as String? ?? '';
+      final indexed = SearchTokenizer.toIndexText(raw);
+      if (indexed.isEmpty) continue;
+      await db.insert('memory_chunks_fts', {
+        'chunk_id': row['id'],
+        'content': indexed,
+      });
+    }
   }
 
   Future<void> closeForTest() async {
@@ -168,13 +257,140 @@ class DatabaseService {
 
   // --- Documents ---
 
+  Future<PdfDocumentRecord?> findDocumentByContentHash(
+    String contentHash,
+  ) async {
+    final rows = await db.query(
+      'documents',
+      where: 'content_hash = ?',
+      whereArgs: [contentHash],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return PdfDocumentRecord.fromMap(rows.first);
+  }
+
+  Future<PdfDocumentRecord?> findDocumentById(String docId) async {
+    final rows = await db.query(
+      'documents',
+      where: 'id = ?',
+      whereArgs: [docId],
+      limit: 1,
+    );
+    if (rows.isEmpty) return null;
+    return PdfDocumentRecord.fromMap(rows.first);
+  }
+
+  /// Primary import path: identifies documents by SHA-256 [contentHash],
+  /// seamlessly migrating any legacy v2 record matched by [legacySourcePath].
+  Future<PdfDocumentRecord> upsertDocumentByHash({
+    required String id,
+    required String contentHash,
+    required String title,
+    required String filePath,
+    required String relativePath,
+    String? legacySourcePath,
+    String projectId = defaultProjectId,
+    int lastPage = 1,
+  }) async {
+    final now = DateTime.now().millisecondsSinceEpoch;
+
+    // 1) Exact match by SHA-256 content hash.
+    final byHash = await findDocumentByContentHash(contentHash);
+    if (byHash != null) {
+      await db.update(
+        'documents',
+        {
+          'file_path': filePath,
+          'relative_path': relativePath,
+          'updated_at': now,
+        },
+        where: 'id = ?',
+        whereArgs: [byHash.id],
+      );
+      return byHash.copyWith(
+        filePath: filePath,
+        relativePath: relativePath,
+        updatedAt: now,
+      );
+    }
+
+    // 2) Legacy v2 record matched by original source path or canonical path.
+    final legacyPaths = <String>{
+      filePath,
+      if (legacySourcePath != null && legacySourcePath.isNotEmpty)
+        legacySourcePath,
+    };
+    for (final candidate in legacyPaths) {
+      final rows = await db.query(
+        'documents',
+        where: 'file_path = ?',
+        whereArgs: [candidate],
+        limit: 1,
+      );
+      if (rows.isNotEmpty) {
+        final existing = PdfDocumentRecord.fromMap(rows.first);
+        await db.update(
+          'documents',
+          {
+            'file_path': filePath,
+            'content_hash': contentHash,
+            'relative_path': relativePath,
+            'updated_at': now,
+          },
+          where: 'id = ?',
+          whereArgs: [existing.id],
+        );
+        return existing.copyWith(
+          filePath: filePath,
+          contentHash: contentHash,
+          relativePath: relativePath,
+          updatedAt: now,
+        );
+      }
+    }
+
+    // 3) Brand-new document.
+    final record = PdfDocumentRecord(
+      id: id,
+      projectId: projectId,
+      title: title,
+      filePath: filePath,
+      contentHash: contentHash,
+      relativePath: relativePath,
+      lastPage: lastPage,
+      updatedAt: now,
+    );
+    await db.insert('documents', record.toMap());
+    return record;
+  }
+
+  /// Legacy path-based upsert retained for backward compatibility with direct
+  /// unit tests and callers that do not pass a content hash.
   Future<PdfDocumentRecord> upsertDocument({
     required String id,
     required String title,
     required String filePath,
+    String? contentHash,
+    String? relativePath,
     String projectId = defaultProjectId,
     int lastPage = 1,
   }) async {
+    if (contentHash != null &&
+        contentHash.isNotEmpty &&
+        relativePath != null &&
+        relativePath.isNotEmpty) {
+      return upsertDocumentByHash(
+        id: id,
+        contentHash: contentHash,
+        title: title,
+        filePath: filePath,
+        relativePath: relativePath,
+        projectId: projectId,
+        lastPage: lastPage,
+      );
+    }
+
     final existing = await db.query(
       'documents',
       where: 'file_path = ?',
@@ -190,13 +406,15 @@ class DatabaseService {
         where: 'id = ?',
         whereArgs: [record.id],
       );
-      return record;
+      return record.copyWith(updatedAt: now);
     }
     final record = PdfDocumentRecord(
       id: id,
       projectId: projectId,
       title: title,
       filePath: filePath,
+      contentHash: contentHash,
+      relativePath: relativePath,
       lastPage: lastPage,
       updatedAt: now,
     );
@@ -204,16 +422,26 @@ class DatabaseService {
     return record;
   }
 
+  /// Reassigns a document to [projectId] and migrates that document's
+  /// project-scoped memories along with it so project isolation stays intact.
   Future<void> updateDocumentProject(String docId, String projectId) async {
-    await db.update(
-      'documents',
-      {
-        'project_id': projectId,
-        'updated_at': DateTime.now().millisecondsSinceEpoch,
-      },
-      where: 'id = ?',
-      whereArgs: [docId],
-    );
+    await db.transaction((txn) async {
+      await txn.update(
+        'documents',
+        {
+          'project_id': projectId,
+          'updated_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        where: 'id = ?',
+        whereArgs: [docId],
+      );
+      await txn.update(
+        'memory_chunks',
+        {'scope_id': projectId},
+        where: 'doc_id = ? AND scope_type = ?',
+        whereArgs: [docId, MemoryScope.project.value],
+      );
+    });
   }
 
   Future<void> updateLastPage(String docId, int page) async {
@@ -245,13 +473,16 @@ class DatabaseService {
     );
   }
 
-  Future<List<PdfDocumentRecord>> getRecentDocuments({String? projectId}) async {
+  Future<List<PdfDocumentRecord>> getRecentDocuments({
+    String? projectId,
+    int limit = 30,
+  }) async {
     final rows = await db.query(
       'documents',
       where: projectId != null ? 'project_id = ?' : null,
       whereArgs: projectId != null ? [projectId] : null,
       orderBy: 'updated_at DESC',
-      limit: 30,
+      limit: limit,
     );
     return rows.map(PdfDocumentRecord.fromMap).toList();
   }
@@ -300,40 +531,62 @@ class DatabaseService {
     return [];
   }
 
+  /// Atomically replaces the vector handwriting layer while preserving any
+  /// rasterBlock or aiOverlay layers on the same page.
   Future<void> savePageStrokes(
     String docId,
     int pageNumber,
     List<InkStroke> strokes,
   ) async {
-    final existing = await loadPageLayers(docId, pageNumber);
-    final updatedLayers = <PageLayer>[];
-    bool replaced = false;
-
-    for (final layer in existing) {
-      if (!replaced &&
-          (layer.id == defaultVectorLayerId ||
-              layer.type == PageLayerType.vector)) {
-        updatedLayers.add(layer.copyWith(strokes: strokes));
-        replaced = true;
-      } else {
-        updatedLayers.add(layer);
-      }
-    }
-
-    if (!replaced) {
-      updatedLayers.insert(
-        0,
-        PageLayer(
-          id: defaultVectorLayerId,
-          name: '手写层',
-          type: PageLayerType.vector,
-          zIndex: 0,
-          strokes: strokes,
-        ),
+    await db.transaction((txn) async {
+      final rows = await txn.query(
+        'page_layers',
+        where: 'doc_id = ? AND page_number = ?',
+        whereArgs: [docId, pageNumber],
+        limit: 1,
       );
-    }
+      final existing = rows.isEmpty
+          ? const <PageLayer>[]
+          : PageLayer.decodeList(rows.first['layers_json'] as String? ?? '');
 
-    await savePageLayers(docId, pageNumber, updatedLayers);
+      final updatedLayers = <PageLayer>[];
+      bool replaced = false;
+
+      for (final layer in existing) {
+        if (!replaced &&
+            (layer.id == defaultVectorLayerId ||
+                layer.type == PageLayerType.vector)) {
+          updatedLayers.add(layer.copyWith(strokes: strokes));
+          replaced = true;
+        } else {
+          updatedLayers.add(layer);
+        }
+      }
+
+      if (!replaced) {
+        updatedLayers.insert(
+          0,
+          PageLayer(
+            id: defaultVectorLayerId,
+            name: '手写层',
+            type: PageLayerType.vector,
+            zIndex: 0,
+            strokes: strokes,
+          ),
+        );
+      }
+
+      await txn.insert(
+        'page_layers',
+        {
+          'doc_id': docId,
+          'page_number': pageNumber,
+          'layers_json': PageLayer.encodeList(updatedLayers),
+          'updated_at': DateTime.now().millisecondsSinceEpoch,
+        },
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
+    });
   }
 
   // --- Full-Document Cross-Page Text Index ---
@@ -345,6 +598,7 @@ class DatabaseService {
   }) async {
     final cleaned = content.replaceAll(RegExp(r'\s+'), ' ').trim();
     if (cleaned.isEmpty) return;
+    final indexed = SearchTokenizer.toIndexText(cleaned);
 
     await db.transaction((txn) async {
       await txn.insert(
@@ -362,11 +616,13 @@ class DatabaseService {
         where: 'doc_id = ? AND page_number = ?',
         whereArgs: [docId, pageNumber],
       );
-      await txn.insert('document_pages_fts', {
-        'doc_id': docId,
-        'page_number': pageNumber,
-        'content': cleaned,
-      });
+      if (indexed.isNotEmpty) {
+        await txn.insert('document_pages_fts', {
+          'doc_id': docId,
+          'page_number': pageNumber,
+          'content': indexed,
+        });
+      }
     });
   }
 
@@ -389,7 +645,7 @@ class DatabaseService {
       'SELECT COUNT(*) as cnt FROM document_pages WHERE doc_id = ?',
       [docId],
     );
-    return Sqflite.firstIntValue(res) ?? 0;
+    return (res.firstOrNull?['cnt'] as num?)?.toInt() ?? 0;
   }
 
   Future<List<DocumentPageText>> searchDocumentPages(
@@ -398,39 +654,41 @@ class DatabaseService {
     int? excludePage,
     int limit = 4,
   }) async {
-    final tokens = _extractSearchTokens(query);
-    if (tokens.isEmpty) return [];
-    final matchExpr = tokens.join(' OR ');
-
-    try {
-      final rows = await db.rawQuery('''
-        SELECT p.*
-        FROM document_pages_fts f
-        JOIN document_pages p
-          ON p.doc_id = f.doc_id AND p.page_number = f.page_number
-        WHERE f.doc_id = ? AND document_pages_fts MATCH ?
-          ${excludePage != null ? 'AND p.page_number != ?' : ''}
-        LIMIT ?
-      ''', [
-        docId,
-        matchExpr,
-        if (excludePage != null) excludePage,
-        limit,
-      ]);
-      if (rows.isNotEmpty) {
-        return rows.map(DocumentPageText.fromMap).toList();
+    final matchExpr = SearchTokenizer.toMatchQuery(query);
+    if (matchExpr != null) {
+      try {
+        final rows = await db.rawQuery('''
+          SELECT p.*
+          FROM document_pages_fts f
+          JOIN document_pages p
+            ON p.doc_id = f.doc_id AND p.page_number = f.page_number
+          WHERE f.doc_id = ? AND document_pages_fts MATCH ?
+            ${excludePage != null ? 'AND p.page_number != ?' : ''}
+          ORDER BY bm25(document_pages_fts) ASC
+          LIMIT ?
+        ''', [
+          docId,
+          matchExpr,
+          if (excludePage != null) excludePage,
+          limit,
+        ]);
+        if (rows.isNotEmpty) {
+          return rows.map(DocumentPageText.fromMap).toList();
+        }
+      } catch (_) {
+        // Fall through to LIKE fallback.
       }
-    } catch (_) {
-      // Fall through to LIKE fallback for CJK phrases
     }
 
-    // CJK-friendly LIKE fallback across top tokens
+    final likeTokens = _extractLikeTokens(query);
+    if (likeTokens.isEmpty) return [];
+
     final likeConditions =
-        List.filled(tokens.length, 'content LIKE ?').join(' OR ');
+        List.filled(likeTokens.length, 'content LIKE ?').join(' OR ');
     final args = <Object?>[
       docId,
       if (excludePage != null) excludePage,
-      ...tokens.map((t) => '%$t%'),
+      ...likeTokens.map((t) => '%$t%'),
       limit,
     ];
     final rows = await db.rawQuery('''
@@ -448,6 +706,7 @@ class DatabaseService {
   // --- Dual-Layer Long-Term Memory Chunks ---
 
   Future<void> insertMemoryChunk(MemoryChunk chunk) async {
+    final indexed = SearchTokenizer.toIndexText(chunk.content);
     await db.transaction((txn) async {
       await txn.insert(
         'memory_chunks',
@@ -459,10 +718,12 @@ class DatabaseService {
         where: 'chunk_id = ?',
         whereArgs: [chunk.id],
       );
-      await txn.insert('memory_chunks_fts', {
-        'chunk_id': chunk.id,
-        'content': chunk.content,
-      });
+      if (indexed.isNotEmpty) {
+        await txn.insert('memory_chunks_fts', {
+          'chunk_id': chunk.id,
+          'content': indexed,
+        });
+      }
     });
   }
 
@@ -495,10 +756,6 @@ class DatabaseService {
     String? scopeId,
     int limit = 6,
   }) async {
-    final tokens = _extractSearchTokens(query);
-    if (tokens.isEmpty) return [];
-    final matchExpr = tokens.join(' OR ');
-
     final extraWhere = <String>[];
     final extraArgs = <Object?>[];
     if (scopeType != null) {
@@ -512,22 +769,30 @@ class DatabaseService {
     final extraSql =
         extraWhere.isEmpty ? '' : 'AND ${extraWhere.join(' AND ')}';
 
-    try {
-      final rows = await db.rawQuery('''
-        SELECT m.*
-        FROM memory_chunks_fts f
-        JOIN memory_chunks m ON m.id = f.chunk_id
-        WHERE memory_chunks_fts MATCH ? $extraSql
-        LIMIT ?
-      ''', [matchExpr, ...extraArgs, limit]);
-      if (rows.isNotEmpty) {
-        return rows.map(MemoryChunk.fromMap).toList();
+    final matchExpr = SearchTokenizer.toMatchQuery(query);
+    if (matchExpr != null) {
+      try {
+        final rows = await db.rawQuery('''
+          SELECT m.*
+          FROM memory_chunks_fts f
+          JOIN memory_chunks m ON m.id = f.chunk_id
+          WHERE memory_chunks_fts MATCH ? $extraSql
+          ORDER BY bm25(memory_chunks_fts) ASC
+          LIMIT ?
+        ''', [matchExpr, ...extraArgs, limit]);
+        if (rows.isNotEmpty) {
+          return rows.map(MemoryChunk.fromMap).toList();
+        }
+      } catch (_) {
+        // Fall through to LIKE fallback.
       }
-    } catch (_) {
-      // Fall through to LIKE fallback
     }
 
-    final likeWhere = List.filled(tokens.length, 'content LIKE ?').join(' OR ');
+    final likeTokens = _extractLikeTokens(query);
+    if (likeTokens.isEmpty) return [];
+
+    final likeWhere =
+        List.filled(likeTokens.length, 'content LIKE ?').join(' OR ');
     final plainExtraWhere = <String>[];
     if (scopeType != null) plainExtraWhere.add('scope_type = ?');
     if (scopeId != null) plainExtraWhere.add('scope_id = ?');
@@ -543,13 +808,16 @@ class DatabaseService {
       LIMIT ?
     ''', [
       ...extraArgs,
-      ...tokens.map((t) => '%$t%'),
+      ...likeTokens.map((t) => '%$t%'),
       limit,
     ]);
     return rows.map(MemoryChunk.fromMap).toList();
   }
 
-  Future<int> countMemoryChunks({MemoryScope? scopeType, String? scopeId}) async {
+  Future<int> countMemoryChunks({
+    MemoryScope? scopeType,
+    String? scopeId,
+  }) async {
     final whereParts = <String>[];
     final args = <Object?>[];
     if (scopeType != null) {
@@ -566,7 +834,7 @@ class DatabaseService {
       'SELECT COUNT(*) as cnt FROM memory_chunks $whereSql',
       args,
     );
-    return Sqflite.firstIntValue(result) ?? 0;
+    return (result.firstOrNull?['cnt'] as num?)?.toInt() ?? 0;
   }
 
   // --- Chat Messages ---
@@ -585,14 +853,15 @@ class DatabaseService {
     return rows.map(ChatMessage.fromMap).toList();
   }
 
-  List<String> _extractSearchTokens(String query) {
-    final cleaned = query.replaceAll(RegExp(r'["*():^~?!，。？！、；：]'), ' ').trim();
-    if (cleaned.isEmpty) return [];
-    final rawParts =
-        cleaned.split(RegExp(r'\s+')).where((w) => w.length >= 2).toList();
-    if (rawParts.isNotEmpty) {
-      return rawParts.take(6).toList();
+  List<String> _extractLikeTokens(String query) {
+    final unique = <String>{};
+    for (final t in SearchTokenizer.tokenize(query)) {
+      unique.add(t);
+      if (unique.length >= 8) break;
     }
-    return [cleaned];
+    if (unique.isEmpty && query.trim().isNotEmpty) {
+      unique.add(query.trim());
+    }
+    return unique.toList();
   }
 }
