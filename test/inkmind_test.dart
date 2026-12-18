@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:inkmind/models/ai_mode.dart';
 import 'package:inkmind/models/layer.dart';
+import 'package:inkmind/models/memory_item.dart';
 import 'package:inkmind/models/stroke.dart';
 import 'package:inkmind/services/database_service.dart';
 import 'package:inkmind/services/document_library_service.dart';
@@ -15,7 +16,11 @@ import 'package:inkmind/services/memory_service.dart';
 import 'package:inkmind/services/page_stroke_manager.dart';
 import 'package:inkmind/services/search_tokenizer.dart';
 import 'package:inkmind/services/secret_storage.dart';
+import 'package:inkmind/theme/inkmind_theme.dart';
+import 'package:inkmind/widgets/ai_sidebar.dart';
+import 'package:inkmind/widgets/floating_ink_toolbar.dart';
 import 'package:inkmind/widgets/ink_overlay.dart';
+import 'package:inkmind/widgets/library_view.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -811,6 +816,187 @@ void main() {
               .having((e) => e.code, 'code', GeminiErrorCode.cancelled),
         ),
       );
+    });
+  });
+
+  group('Swiss Monochrome UI components', () {
+    testWidgets('LibraryView filters documents by project space and search query',
+        (tester) async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final projects = [
+        ProjectSpace(id: 'p1', name: '考研数学', createdAt: now),
+        ProjectSpace(id: 'p2', name: '电路原理', createdAt: now),
+      ];
+      final docs = [
+        PdfDocumentRecord(
+          id: 'd1',
+          projectId: 'p1',
+          title: '线性代数强化讲义.pdf',
+          filePath: '/tmp/la.pdf',
+          lastPage: 12,
+          totalPages: 48,
+          indexedPages: 48,
+          updatedAt: now,
+        ),
+        PdfDocumentRecord(
+          id: 'd2',
+          projectId: 'p2',
+          title: '基尔霍夫电路分析.pdf',
+          filePath: '/tmp/circuit.pdf',
+          lastPage: 3,
+          totalPages: 20,
+          indexedPages: 10,
+          updatedAt: now,
+        ),
+      ];
+      PdfDocumentRecord? opened;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: InkMindTheme.light(),
+          home: Scaffold(
+            body: LibraryView(
+              projects: projects,
+              documents: docs,
+              activeDocId: 'd1',
+              memoryCount: 7,
+              isImporting: false,
+              onOpenDocument: (d) => opened = d,
+              onImportPdf: () {},
+              onCreateProject: () {},
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('线性代数强化讲义.pdf'), findsOneWidget);
+      expect(find.text('基尔霍夫电路分析.pdf'), findsOneWidget);
+
+      // Filter by project '电路原理'
+      await tester.tap(find.text('电路原理').first);
+      await tester.pumpAndSettle();
+      expect(find.text('线性代数强化讲义.pdf'), findsNothing);
+      expect(find.text('基尔霍夫电路分析.pdf'), findsOneWidget);
+
+      // Tap card to open document
+      await tester.tap(find.text('基尔霍夫电路分析.pdf'));
+      await tester.pump();
+      expect(opened?.id, 'd2');
+
+      // Reset to '全部' and test search box
+      await tester.tap(find.text('全部'));
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), '线性代数');
+      await tester.pumpAndSettle();
+      expect(find.text('线性代数强化讲义.pdf'), findsOneWidget);
+      expect(find.text('基尔霍夫电路分析.pdf'), findsNothing);
+    });
+
+    testWidgets('FloatingInkToolbar switches tools and stylus mode cleanly',
+        (tester) async {
+      InkTool tool = InkTool.pen;
+      bool stylusOnly = false;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: InkMindTheme.dark(),
+          home: Scaffold(
+            body: Center(
+              child: StatefulBuilder(
+                builder: (_, setState) => FloatingInkToolbar(
+                  activeTool: tool,
+                  activeColor: FloatingInkToolbar.palette.first.$2,
+                  strokeWidthRatio: 0.0038,
+                  stylusOnlyMode: stylusOnly,
+                  canUndo: true,
+                  canRedo: false,
+                  onToolChanged: (t) => setState(() => tool = t),
+                  onColorChanged: (_) {},
+                  onWidthChanged: (_) {},
+                  onStylusOnlyChanged: (v) => setState(() => stylusOnly = v),
+                  onUndo: () {},
+                  onRedo: () {},
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('荧光笔'));
+      await tester.pump();
+      expect(tool, InkTool.highlighter);
+
+      await tester.tap(find.text('仅笔'));
+      await tester.pump();
+      expect(stylusOnly, true);
+    });
+
+    testWidgets('AiSidebar displays all 5 modes without clipping and renders Markdown + LaTeX history',
+        (tester) async {
+      await DatabaseService.instance.closeForTest();
+      await DatabaseService.instance.init(customPath: inMemoryDatabasePath);
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final doc = await DatabaseService.instance.upsertDocument(
+        id: 'doc-md',
+        title: '高数公式.pdf',
+        filePath: '/tmp/math.pdf',
+      );
+      await DatabaseService.instance.insertChatMessage(
+        ChatMessage(
+          id: 'm1',
+          docId: doc.id,
+          pageNumber: 1,
+          role: 'user',
+          text: '解释牛顿莱布尼茨公式',
+          createdAt: now,
+        ),
+      );
+      await DatabaseService.instance.insertChatMessage(
+        ChatMessage(
+          id: 'm2',
+          docId: doc.id,
+          pageNumber: 1,
+          role: 'model',
+          text: '### 核心结论\n定积分满足 \$\\int_a^b f(x)\\,dx = F(b) - F(a)\$。',
+          crossPageHitCount: 2,
+          memoryHitCount: 1,
+          createdAt: now + 1,
+        ),
+      );
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: InkMindTheme.light(),
+          home: Scaffold(
+            body: SizedBox(
+              width: 340,
+              height: 700,
+              child: AiSidebar(
+                currentDoc: doc,
+                currentProject: null,
+                currentPage: 1,
+                totalPages: 12,
+                indexedPages: 12,
+                onExtractCurrentPageText: () async => '',
+                onCapturePageSnapshot: () async => null,
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // All 5 mode segments must be visible within 340px width
+      for (final mode in AiMode.values) {
+        expect(find.text(mode.shortLabel), findsOneWidget);
+      }
+      expect(find.text('跨页联动 2 页'), findsOneWidget);
+      expect(find.text('命中记忆 1 条'), findsOneWidget);
+      expect(find.text('复制'), findsOneWidget);
+      expect(find.text('归档记忆'), findsOneWidget);
+
+      await DatabaseService.instance.closeForTest();
     });
   });
 }

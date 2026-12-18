@@ -1,5 +1,6 @@
 import 'dart:async';
-import 'dart:typed_data';
+import 'package:flutter/services.dart';
+import 'package:gpt_markdown/gpt_markdown.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 import '../models/ai_mode.dart';
@@ -7,6 +8,7 @@ import '../models/memory_item.dart';
 import '../services/database_service.dart';
 import '../services/gemini_service.dart';
 import '../services/memory_service.dart';
+import '../theme/inkmind_theme.dart';
 
 class AiSidebar extends StatefulWidget {
   final PdfDocumentRecord? currentDoc;
@@ -37,6 +39,7 @@ class AiSidebar extends StatefulWidget {
 class _AiSidebarState extends State<AiSidebar> {
   static const _uuid = Uuid();
   final _inputController = TextEditingController();
+  final _inputFocus = FocusNode();
   final _scrollController = ScrollController();
 
   List<ChatMessage> _messages = [];
@@ -48,6 +51,7 @@ class _AiSidebarState extends State<AiSidebar> {
   bool _useGlobalMemory = true;
 
   bool _isStreaming = false;
+  bool _composerFocused = false;
   String _streamingBuffer = '';
   String? _errorMessage;
   int _lastMemoryHits = 0;
@@ -57,7 +61,14 @@ class _AiSidebarState extends State<AiSidebar> {
   @override
   void initState() {
     super.initState();
+    _inputFocus.addListener(_onFocusChanged);
     _loadHistory();
+  }
+
+  void _onFocusChanged() {
+    if (mounted && _composerFocused != _inputFocus.hasFocus) {
+      setState(() => _composerFocused = _inputFocus.hasFocus);
+    }
   }
 
   @override
@@ -95,8 +106,8 @@ class _AiSidebarState extends State<AiSidebar> {
       if (_scrollController.hasClients) {
         _scrollController.animateTo(
           _scrollController.position.maxScrollExtent,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
+          duration: InkMindMotion.resolve(context, InkMindMotion.standard),
+          curve: InkMindMotion.easeOut,
         );
       }
     });
@@ -104,6 +115,18 @@ class _AiSidebarState extends State<AiSidebar> {
 
   void _cancelGeneration() {
     _cancelToken?.cancel();
+  }
+
+  Future<void> _copyText(String text) async {
+    await Clipboard.setData(ClipboardData(text: text));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('已复制到剪贴板'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+    }
   }
 
   Future<void> _pinAnswerToMemory(ChatMessage msg, MemoryScope scope) async {
@@ -137,8 +160,8 @@ class _AiSidebarState extends State<AiSidebar> {
     }
   }
 
-  Future<void> _sendQuestion() async {
-    final question = _inputController.text.trim();
+  Future<void> _sendQuestion([String? overridePrompt]) async {
+    final question = (overridePrompt ?? _inputController.text).trim();
     if (question.isEmpty || _isStreaming) return;
 
     final config = await GeminiService.instance.loadConfig();
@@ -156,7 +179,9 @@ class _AiSidebarState extends State<AiSidebar> {
         widget.currentProject?.id ?? DatabaseService.defaultProjectId;
     final docTitle = widget.currentDoc?.title ?? '未打开文档';
     final currentPage = widget.currentPage;
-    _inputController.clear();
+    if (overridePrompt == null) {
+      _inputController.clear();
+    }
 
     final cancelToken = GeminiCancelToken();
     _cancelToken = cancelToken;
@@ -265,8 +290,6 @@ class _AiSidebarState extends State<AiSidebar> {
 
       await DatabaseService.instance.insertChatMessage(modelMsg);
 
-      // Only persist successful answers into long-term memory when explicitly
-      // enabled in settings, avoiding memory pollution from casual turns or errors.
       if (config.autoSaveQaToMemory) {
         final qaText =
             '问：$question\n答：${finalAnswer.length > 600 ? finalAnswer.substring(0, 600) : finalAnswer}';
@@ -356,7 +379,6 @@ class _AiSidebarState extends State<AiSidebar> {
       return;
     }
 
-    // Never persist API/network error text into long-term memory or chat context.
     if (mounted) {
       setState(() {
         _streamingBuffer = '';
@@ -369,6 +391,8 @@ class _AiSidebarState extends State<AiSidebar> {
   @override
   void dispose() {
     _cancelToken?.cancel();
+    _inputFocus.removeListener(_onFocusChanged);
+    _inputFocus.dispose();
     _inputController.dispose();
     _scrollController.dispose();
     super.dispose();
@@ -376,179 +400,275 @@ class _AiSidebarState extends State<AiSidebar> {
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    final pageStatus = widget.totalPages > 0
-        ? '第 ${widget.currentPage}/${widget.totalPages} 页 · 已联动 ${widget.indexedPages} 页'
-        : '第 ${widget.currentPage} 页';
+    final c = InkMindColors.of(context);
+    final hasDoc = widget.currentDoc != null;
+    final pageMeta = hasDoc
+        ? (widget.totalPages > 0
+            ? 'P ${widget.currentPage}/${widget.totalPages} · 已联动 ${widget.indexedPages} 页'
+            : 'P ${widget.currentPage}')
+        : '书库待命';
 
     return Container(
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLowest,
-        border: Border(left: BorderSide(color: cs.outlineVariant)),
-      ),
+      color: c.surface,
       child: Column(
         children: [
+          // Header strip
           Padding(
-            padding: const EdgeInsets.fromLTRB(12, 10, 12, 4),
+            padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
             child: Row(
               children: [
-                Icon(Icons.auto_awesome, size: 18, color: cs.primary),
+                Container(
+                  width: 7,
+                  height: 7,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: _isStreaming ? c.accent : c.success,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Text(
+                  'InkMind AI',
+                  style: TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w600,
+                    color: c.textPrimary,
+                  ),
+                ),
+                const Spacer(),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: c.surfaceSubtle,
+                    borderRadius: BorderRadius.circular(5),
+                  ),
+                  child: Text(
+                    pageMeta,
+                    style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.w500,
+                      color: c.textSecondary,
+                      fontFeatures: InkMindTheme.tabularFigures,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+
+          // Full-width 5-mode Swiss segmented control (zero clipping at 320px+)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: _ModeSegmentedBar(
+              activeMode: _activeMode,
+              onChanged: (m) => setState(() => _activeMode = m),
+            ),
+          ),
+          const SizedBox(height: 8),
+
+          // Ambient Context Controls (clean minimal toggles, no jumping checkmarks)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: Row(
+              children: [
+                Expanded(
+                  child: _ContextTogglePill(
+                    icon: Icons.visibility_outlined,
+                    label: '实时看屏',
+                    active: _watchScreen,
+                    onTap: () => setState(() => _watchScreen = !_watchScreen),
+                  ),
+                ),
                 const SizedBox(width: 6),
                 Expanded(
-                  child: Text(
-                    'InkMind AI · $pageStatus',
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleSmall,
+                  child: _ContextTogglePill(
+                    icon: Icons.link_rounded,
+                    label: '跨页联动',
+                    active: _crossPageLink,
+                    onTap: () =>
+                        setState(() => _crossPageLink = !_crossPageLink),
+                  ),
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: _ContextTogglePill(
+                    icon: Icons.hub_outlined,
+                    label: '全局记忆',
+                    active: _useGlobalMemory,
+                    onTap: () =>
+                        setState(() => _useGlobalMemory = !_useGlobalMemory),
                   ),
                 ),
               ],
             ),
           ),
-          // AI Operating Modes Bar
-          SizedBox(
-            height: 36,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 10),
-              children: AiMode.values.map((mode) {
-                return Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: ChoiceChip(
-                    label: Text(
-                      mode.label,
-                      style: const TextStyle(fontSize: 12),
-                    ),
-                    selected: _activeMode == mode,
-                    onSelected: (_) => setState(() => _activeMode = mode),
-                    visualDensity: VisualDensity.compact,
-                  ),
-                );
-              }).toList(),
-            ),
-          ),
-          const SizedBox(height: 4),
-          // Ambient Context Bar (Gemini in Chrome style)
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 10),
-            child: Wrap(
-              spacing: 6,
-              runSpacing: 4,
-              children: [
-                FilterChip(
-                  label: const Text('实时看屏', style: TextStyle(fontSize: 11.5)),
-                  selected: _watchScreen,
-                  onSelected: (v) => setState(() => _watchScreen = v),
-                  visualDensity: VisualDensity.compact,
-                ),
-                FilterChip(
-                  label: const Text('跨页联动', style: TextStyle(fontSize: 11.5)),
-                  selected: _crossPageLink,
-                  onSelected: (v) => setState(() => _crossPageLink = v),
-                  visualDensity: VisualDensity.compact,
-                ),
-                FilterChip(
-                  label: const Text('跨项目记忆', style: TextStyle(fontSize: 11.5)),
-                  selected: _useGlobalMemory,
-                  onSelected: (v) => setState(() => _useGlobalMemory = v),
-                  visualDensity: VisualDensity.compact,
-                ),
-              ],
-            ),
-          ),
-          const Divider(height: 12),
+          const SizedBox(height: 10),
+          Divider(height: 1, color: c.border),
+
+          // Messages or structured empty starter view
           Expanded(
-            child: ListView.builder(
-              controller: _scrollController,
-              padding: const EdgeInsets.all(12),
-              itemCount: _messages.length + (_isStreaming ? 1 : 0),
-              itemBuilder: (context, index) {
-                if (_isStreaming && index == _messages.length) {
-                  return _MessageBubble(
-                    isUser: false,
-                    text: _streamingBuffer.isEmpty
-                        ? '正在看屏与跨页思考...'
-                        : _streamingBuffer,
-                    memoryHits: _lastMemoryHits,
-                    crossPageHits: _lastCrossPageHits,
-                  );
-                }
-                final msg = _messages[index];
-                return _MessageBubble(
-                  isUser: msg.role == 'user',
-                  text: msg.text,
-                  memoryHits: msg.memoryHitCount,
-                  crossPageHits: msg.crossPageHitCount,
-                  onArchive: msg.role == 'model'
-                      ? (scope) => _pinAnswerToMemory(msg, scope)
-                      : null,
-                );
-              },
-            ),
+            child: _messages.isEmpty && !_isStreaming
+                ? _AiEmptyStarter(
+                    mode: _activeMode,
+                    onPickPrompt: (prompt) => _sendQuestion(prompt),
+                  )
+                : ListView.builder(
+                    controller: _scrollController,
+                    padding: const EdgeInsets.fromLTRB(14, 14, 14, 12),
+                    itemCount: _messages.length + (_isStreaming ? 1 : 0),
+                    itemBuilder: (context, index) {
+                      if (_isStreaming && index == _messages.length) {
+                        return _ModelReplyBlock(
+                          text: _streamingBuffer,
+                          isStreaming: true,
+                          memoryHits: _lastMemoryHits,
+                          crossPageHits: _lastCrossPageHits,
+                        );
+                      }
+                      final msg = _messages[index];
+                      if (msg.role == 'user') {
+                        return _UserMessageBubble(text: msg.text);
+                      }
+                      return _ModelReplyBlock(
+                        text: msg.text,
+                        isStreaming: false,
+                        memoryHits: msg.memoryHitCount,
+                        crossPageHits: msg.crossPageHitCount,
+                        onCopy: () => _copyText(msg.text),
+                        onArchive: (scope) => _pinAnswerToMemory(msg, scope),
+                      );
+                    },
+                  ),
           ),
+
+          // Inline error banner (never written to memory)
           if (_errorMessage != null)
             Container(
               width: double.infinity,
-              margin: const EdgeInsets.fromLTRB(10, 0, 10, 4),
+              margin: const EdgeInsets.fromLTRB(12, 0, 12, 8),
               padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
               decoration: BoxDecoration(
-                color: cs.errorContainer,
-                borderRadius: BorderRadius.circular(10),
+                color: c.dangerSubtle,
+                borderRadius: BorderRadius.circular(InkMindRadius.md),
+                border: Border.all(color: c.danger.withValues(alpha: 0.25)),
               ),
               child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  Icon(Icons.error_outline, size: 16, color: cs.onErrorContainer),
+                  Padding(
+                    padding: const EdgeInsets.only(top: 1),
+                    child: Icon(
+                      Icons.error_outline_rounded,
+                      size: 15,
+                      color: c.onDangerSubtle,
+                    ),
+                  ),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
                       _errorMessage!,
                       style: TextStyle(
                         fontSize: 12,
-                        color: cs.onErrorContainer,
+                        height: 1.4,
+                        color: c.onDangerSubtle,
                       ),
                     ),
                   ),
-                  IconButton(
-                    icon: Icon(Icons.close, size: 16, color: cs.onErrorContainer),
-                    visualDensity: VisualDensity.compact,
-                    onPressed: () => setState(() => _errorMessage = null),
+                  InkWell(
+                    onTap: () => setState(() => _errorMessage = null),
+                    borderRadius: BorderRadius.circular(4),
+                    child: Padding(
+                      padding: const EdgeInsets.all(2),
+                      child: Icon(
+                        Icons.close_rounded,
+                        size: 15,
+                        color: c.onDangerSubtle,
+                      ),
+                    ),
                   ),
                 ],
               ),
             ),
+
+          // Refined Swiss Composer (outer 12px, padding 4px, inner button 8px)
           Padding(
-            padding: const EdgeInsets.all(10),
-            child: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: _inputController,
-                    minLines: 1,
-                    maxLines: 4,
-                    textInputAction: TextInputAction.send,
-                    onSubmitted: (_) => _sendQuestion(),
-                    decoration: InputDecoration(
-                      hintText: '${_activeMode.shortDesc}（可直接在页上画圈再问）...',
-                      isDense: true,
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
+            child: AnimatedContainer(
+              duration: InkMindMotion.resolve(context, InkMindMotion.fast),
+              padding: const EdgeInsets.fromLTRB(10, 4, 4, 4),
+              decoration: BoxDecoration(
+                color: c.surface,
+                borderRadius: BorderRadius.circular(InkMindRadius.xl),
+                border: Border.all(
+                  color: _composerFocused ? c.accent : c.borderStrong,
+                  width: _composerFocused ? 1.5 : 1,
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.end,
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _inputController,
+                      focusNode: _inputFocus,
+                      minLines: 1,
+                      maxLines: 5,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        height: 1.45,
+                        color: c.textPrimary,
+                      ),
+                      textInputAction: TextInputAction.send,
+                      onSubmitted: (_) => _sendQuestion(),
+                      decoration: InputDecoration(
+                        hintText: '${_activeMode.shortDesc}（可直接在页上画圈再问）…',
+                        hintStyle: TextStyle(
+                          fontSize: 13,
+                          color: c.textMuted,
+                        ),
+                        isDense: true,
+                        filled: false,
+                        contentPadding:
+                            const EdgeInsets.symmetric(vertical: 8),
+                        border: InputBorder.none,
+                        enabledBorder: InputBorder.none,
+                        focusedBorder: InputBorder.none,
                       ),
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                if (_isStreaming)
-                  IconButton.filledTonal(
-                    tooltip: '停止生成',
-                    onPressed: _cancelGeneration,
-                    icon: const Icon(Icons.stop_rounded),
-                  )
-                else
-                  IconButton.filled(
-                    tooltip: '发送提问',
-                    onPressed: _sendQuestion,
-                    icon: const Icon(Icons.send_rounded),
+                  const SizedBox(width: 6),
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 2),
+                    child: Tooltip(
+                      message: _isStreaming ? '停止生成' : '发送提问',
+                      child: Material(
+                        color: _isStreaming ? c.surfaceSubtle : c.accent,
+                        borderRadius: BorderRadius.circular(InkMindRadius.md),
+                        child: InkWell(
+                          borderRadius:
+                              BorderRadius.circular(InkMindRadius.md),
+                          onTap: _isStreaming
+                              ? _cancelGeneration
+                              : () => _sendQuestion(),
+                          child: SizedBox(
+                            width: 32,
+                            height: 32,
+                            child: Icon(
+                              _isStreaming
+                                  ? Icons.stop_rounded
+                                  : Icons.arrow_upward_rounded,
+                              size: 18,
+                              color: _isStreaming
+                                  ? c.textPrimary
+                                  : c.onAccent,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-              ],
+                ],
+              ),
             ),
           ),
         ],
@@ -557,85 +677,520 @@ class _AiSidebarState extends State<AiSidebar> {
   }
 }
 
-class _MessageBubble extends StatelessWidget {
-  final bool isUser;
+class _ModeSegmentedBar extends StatelessWidget {
+  final AiMode activeMode;
+  final ValueChanged<AiMode> onChanged;
+
+  const _ModeSegmentedBar({
+    required this.activeMode,
+    required this.onChanged,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return Container(
+      padding: const EdgeInsets.all(3), // outer 9px = inner 6px + 3px pad
+      decoration: BoxDecoration(
+        color: c.surfaceSubtle,
+        borderRadius: BorderRadius.circular(9),
+        border: Border.all(color: c.border),
+      ),
+      child: Row(
+        children: [
+          for (final mode in AiMode.values)
+            Expanded(
+              child: Tooltip(
+                message: '${mode.label}：${mode.shortDesc}',
+                child: MouseRegion(
+                  cursor: SystemMouseCursors.click,
+                  child: GestureDetector(
+                    onTap: () => onChanged(mode),
+                    child: AnimatedContainer(
+                      duration:
+                          InkMindMotion.resolve(context, InkMindMotion.fast),
+                      curve: InkMindMotion.easeOut,
+                      padding: const EdgeInsets.symmetric(vertical: 6),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: activeMode == mode
+                            ? c.surface
+                            : Colors.transparent,
+                        borderRadius: BorderRadius.circular(InkMindRadius.sm),
+                        boxShadow: activeMode == mode
+                            ? [
+                                BoxShadow(
+                                  color: c.shadowColor,
+                                  blurRadius: 3,
+                                  offset: const Offset(0, 1),
+                                ),
+                              ]
+                            : const [],
+                      ),
+                      child: Text(
+                        mode.shortLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: activeMode == mode
+                              ? FontWeight.w600
+                              : FontWeight.w500,
+                          color: activeMode == mode
+                              ? c.textPrimary
+                              : c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ContextTogglePill extends StatefulWidget {
+  final IconData icon;
+  final String label;
+  final bool active;
+  final VoidCallback onTap;
+
+  const _ContextTogglePill({
+    required this.icon,
+    required this.label,
+    required this.active,
+    required this.onTap,
+  });
+
+  @override
+  State<_ContextTogglePill> createState() => _ContextTogglePillState();
+}
+
+class _ContextTogglePillState extends State<_ContextTogglePill> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: InkMindMotion.resolve(context, InkMindMotion.fast),
+          curve: InkMindMotion.easeOut,
+          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+          decoration: BoxDecoration(
+            color: widget.active
+                ? c.surfaceSubtle
+                : _hovered
+                    ? c.surfaceSubtle.withValues(alpha: 0.5)
+                    : Colors.transparent,
+            borderRadius: BorderRadius.circular(InkMindRadius.sm),
+            border: Border.all(
+              color: widget.active ? c.borderStrong : c.border,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Container(
+                width: 6,
+                height: 6,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: widget.active ? c.accent : c.borderStrong,
+                ),
+              ),
+              const SizedBox(width: 5),
+              Flexible(
+                child: Text(
+                  widget.label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight:
+                        widget.active ? FontWeight.w600 : FontWeight.w400,
+                    color: widget.active ? c.textPrimary : c.textMuted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _AiEmptyStarter extends StatelessWidget {
+  final AiMode mode;
+  final ValueChanged<String> onPickPrompt;
+
+  const _AiEmptyStarter({
+    required this.mode,
+    required this.onPickPrompt,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 24, 16, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+            decoration: BoxDecoration(
+              color: c.surfaceSubtle,
+              borderRadius: BorderRadius.circular(5),
+            ),
+            child: Text(
+              '${mode.label}模式',
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w600,
+                color: c.textSecondary,
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            mode.shortDesc,
+            style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.w600,
+              color: c.textPrimary,
+            ),
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '用红笔或荧光笔在页面上直接画圈、打问号，再发问即可自动看屏并跨页呼应。',
+            style: TextStyle(
+              fontSize: 12.5,
+              height: 1.5,
+              color: c.textSecondary,
+            ),
+          ),
+          const SizedBox(height: 16),
+          Text(
+            '快捷提问',
+            style: TextStyle(
+              fontSize: 11.5,
+              fontWeight: FontWeight.w600,
+              color: c.textMuted,
+            ),
+          ),
+          const SizedBox(height: 8),
+          for (final prompt in mode.quickPrompts) ...[
+            _QuickPromptRow(
+              text: prompt,
+              onTap: () => onPickPrompt(prompt),
+            ),
+            const SizedBox(height: 6),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _QuickPromptRow extends StatefulWidget {
   final String text;
+  final VoidCallback onTap;
+
+  const _QuickPromptRow({
+    required this.text,
+    required this.onTap,
+  });
+
+  @override
+  State<_QuickPromptRow> createState() => _QuickPromptRowState();
+}
+
+class _QuickPromptRowState extends State<_QuickPromptRow> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return MouseRegion(
+      cursor: SystemMouseCursors.click,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        onTap: widget.onTap,
+        child: AnimatedContainer(
+          duration: InkMindMotion.resolve(context, InkMindMotion.fast),
+          width: double.infinity,
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 9),
+          decoration: BoxDecoration(
+            color: _hovered ? c.surfaceSubtle : c.surface,
+            borderRadius: BorderRadius.circular(InkMindRadius.md),
+            border: Border.all(
+              color: _hovered ? c.borderStrong : c.border,
+            ),
+          ),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  widget.text,
+                  style: TextStyle(
+                    fontSize: 12.5,
+                    height: 1.4,
+                    color: c.textPrimary,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Icon(
+                Icons.north_east_rounded,
+                size: 14,
+                color: _hovered ? c.textPrimary : c.textMuted,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _UserMessageBubble extends StatelessWidget {
+  final String text;
+
+  const _UserMessageBubble({required this.text});
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return Align(
+      alignment: Alignment.centerRight,
+      child: Container(
+        margin: const EdgeInsets.only(bottom: 14, left: 36),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+        decoration: BoxDecoration(
+          color: c.surfaceSelected,
+          borderRadius: BorderRadius.circular(InkMindRadius.lg),
+        ),
+        child: SelectableText(
+          text,
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.45,
+            color: c.onSurfaceSelected,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ModelReplyBlock extends StatelessWidget {
+  final String text;
+  final bool isStreaming;
   final int memoryHits;
   final int crossPageHits;
+  final VoidCallback? onCopy;
   final ValueChanged<MemoryScope>? onArchive;
 
-  const _MessageBubble({
-    required this.isUser,
+  const _ModelReplyBlock({
     required this.text,
+    required this.isStreaming,
     this.memoryHits = 0,
     this.crossPageHits = 0,
+    this.onCopy,
     this.onArchive,
   });
 
   @override
   Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
+    final c = InkMindColors.of(context);
     final badges = <String>[
       if (crossPageHits > 0) '跨页联动 $crossPageHits 页',
       if (memoryHits > 0) '命中记忆 $memoryHits 条',
     ];
 
-    return Align(
-      alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-      child: Container(
-        margin: const EdgeInsets.only(bottom: 10),
-        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
-        constraints: const BoxConstraints(maxWidth: 330),
-        decoration: BoxDecoration(
-          color: isUser ? cs.primaryContainer : cs.surfaceContainerHigh,
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            if (!isUser && badges.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.only(bottom: 4),
-                child: Text(
-                  badges.join(' · '),
-                  style: TextStyle(
-                    fontSize: 11,
-                    color: cs.primary,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            SelectableText(
-              text,
-              style: TextStyle(
-                fontSize: 13.5,
-                height: 1.45,
-                color: isUser ? cs.onPrimaryContainer : cs.onSurface,
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 8),
+      decoration: BoxDecoration(
+        color: c.surfaceSubtle.withValues(alpha: 0.65),
+        borderRadius: BorderRadius.circular(InkMindRadius.lg),
+        border: Border.all(color: c.border),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (badges.isNotEmpty || isStreaming)
+            Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  for (final badge in badges)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 6,
+                        vertical: 2,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.accentSubtle,
+                        borderRadius: BorderRadius.circular(4),
+                      ),
+                      child: Text(
+                        badge,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: c.accentText,
+                          fontFeatures: InkMindTheme.tabularFigures,
+                        ),
+                      ),
+                    ),
+                  if (isStreaming && text.isEmpty)
+                    Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 11,
+                          height: 11,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 1.8,
+                            color: c.accent,
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '正在看屏并检索跨页上下文…',
+                          style: TextStyle(
+                            fontSize: 12,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
               ),
             ),
-            if (!isUser && onArchive != null)
-              Align(
-                alignment: Alignment.centerRight,
-                child: PopupMenuButton<MemoryScope>(
-                  tooltip: '归档此回复到长期记忆',
-                  icon: Icon(
-                    Icons.bookmark_add_outlined,
-                    size: 16,
-                    color: cs.onSurfaceVariant,
-                  ),
-                  onSelected: onArchive,
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(
-                      value: MemoryScope.project,
-                      child: Text('存入当前项目专用记忆'),
-                    ),
-                    PopupMenuItem(
-                      value: MemoryScope.global,
-                      child: Text('存入跨项目全局统一记忆'),
-                    ),
-                  ],
+          if (text.isNotEmpty)
+            SelectionArea(
+              child: GptMarkdown(
+                text,
+                useDollarSignsForLatex: true,
+                isStreaming: isStreaming,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  height: 1.55,
+                  color: c.textPrimary,
                 ),
               ),
+            ),
+          if (!isStreaming && text.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                if (onCopy != null)
+                  _ReplyActionButton(
+                    icon: Icons.content_copy_rounded,
+                    label: '复制',
+                    onTap: onCopy!,
+                  ),
+                if (onArchive != null) ...[
+                  const SizedBox(width: 4),
+                  PopupMenuButton<MemoryScope>(
+                    tooltip: '归档此回复到长期记忆',
+                    onSelected: onArchive,
+                    itemBuilder: (_) => const [
+                      PopupMenuItem(
+                        value: MemoryScope.project,
+                        child: Text('存入当前项目专用记忆'),
+                      ),
+                      PopupMenuItem(
+                        value: MemoryScope.global,
+                        child: Text('存入跨项目全局统一记忆'),
+                      ),
+                    ],
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 4,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Icon(
+                            Icons.bookmark_add_outlined,
+                            size: 14,
+                            color: c.textSecondary,
+                          ),
+                          const SizedBox(width: 4),
+                          Text(
+                            '归档记忆',
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w500,
+                              color: c.textSecondary,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ReplyActionButton extends StatelessWidget {
+  final IconData icon;
+  final String label;
+  final VoidCallback onTap;
+
+  const _ReplyActionButton({
+    required this.icon,
+    required this.label,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return InkWell(
+      onTap: onTap,
+      borderRadius: BorderRadius.circular(InkMindRadius.sm),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 4),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(icon, size: 13.5, color: c.textSecondary),
+            const SizedBox(width: 4),
+            Text(
+              label,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w500,
+                color: c.textSecondary,
+              ),
+            ),
           ],
         ),
       ),

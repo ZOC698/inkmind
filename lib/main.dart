@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'screens/workspace_screen.dart';
 import 'services/database_service.dart';
+import 'theme/inkmind_theme.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -16,6 +17,7 @@ Future<void> main() async {
   }
 
   await DatabaseService.instance.init();
+  await InkMindThemeController.instance.load();
   runApp(const InkMindApp());
 }
 
@@ -24,25 +26,18 @@ class InkMindApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'InkMind',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF2563EB),
-          brightness: Brightness.light,
-        ),
-        useMaterial3: true,
-      ),
-      darkTheme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF60A5FA),
-          brightness: Brightness.dark,
-        ),
-        useMaterial3: true,
-      ),
-      themeMode: ThemeMode.system,
-      home: const WorkspaceScreen(),
+    return ValueListenableBuilder<ThemeMode>(
+      valueListenable: InkMindThemeController.instance.mode,
+      builder: (_, themeMode, _) {
+        return MaterialApp(
+          title: 'InkMind',
+          debugShowCheckedModeBanner: false,
+          theme: InkMindTheme.light(),
+          darkTheme: InkMindTheme.dark(),
+          themeMode: themeMode,
+          home: const WorkspaceScreen(),
+        );
+      },
     );
   }
 }
