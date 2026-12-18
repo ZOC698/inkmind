@@ -74,13 +74,6 @@ class _LibraryViewState extends State<LibraryView> {
         builder: (context, constraints) {
           final isCompact = constraints.maxWidth < 640;
           final hPadding = isCompact ? InkMindSpace.md : InkMindSpace.xl;
-          final columns = constraints.maxWidth >= 1080
-              ? 4
-              : constraints.maxWidth >= 780
-                  ? 3
-                  : constraints.maxWidth >= 480
-                      ? 2
-                      : 1;
 
           return CustomScrollView(
             slivers: [
@@ -243,11 +236,11 @@ class _LibraryViewState extends State<LibraryView> {
                     InkMindSpace.xxl,
                   ),
                   sliver: SliverGrid(
-                    gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                      crossAxisCount: columns,
+                    gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                      maxCrossAxisExtent: 340,
+                      mainAxisExtent: 154,
                       mainAxisSpacing: InkMindSpace.md,
                       crossAxisSpacing: InkMindSpace.md,
-                      childAspectRatio: columns == 1 ? 2.35 : 1.38,
                     ),
                     delegate: SliverChildBuilderDelegate(
                       (context, index) {
@@ -527,6 +520,8 @@ class _DocumentCardState extends State<_DocumentCard> {
                             children: [
                               Text(
                                 pageLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w600,
@@ -534,34 +529,42 @@ class _DocumentCardState extends State<_DocumentCard> {
                                   fontFeatures: InkMindTheme.tabularFigures,
                                 ),
                               ),
-                              const Spacer(),
-                              if (doc.indexedPages > 0)
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Container(
-                                      width: 6,
-                                      height: 6,
-                                      decoration: BoxDecoration(
-                                        shape: BoxShape.circle,
-                                        color: isIndexed
-                                            ? c.success
-                                            : c.accentText,
+                              if (doc.indexedPages > 0) ...[
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Row(
+                                    mainAxisAlignment: MainAxisAlignment.end,
+                                    children: [
+                                      Container(
+                                        width: 6,
+                                        height: 6,
+                                        decoration: BoxDecoration(
+                                          shape: BoxShape.circle,
+                                          color: isIndexed
+                                              ? c.success
+                                              : c.accentText,
+                                        ),
                                       ),
-                                    ),
-                                    const SizedBox(width: 4),
-                                    Text(
-                                      isIndexed
-                                          ? '全书已联动'
-                                          : '已联动 ${doc.indexedPages} 页',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        color: c.textMuted,
-                                        fontFeatures: InkMindTheme.tabularFigures,
+                                      const SizedBox(width: 4),
+                                      Flexible(
+                                        child: Text(
+                                          isIndexed
+                                              ? '全书已联动'
+                                              : '已联动 ${doc.indexedPages} 页',
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: c.textMuted,
+                                            fontFeatures:
+                                                InkMindTheme.tabularFigures,
+                                          ),
+                                        ),
                                       ),
-                                    ),
-                                  ],
+                                    ],
+                                  ),
                                 ),
+                              ],
                             ],
                           ),
                           const SizedBox(height: 6),

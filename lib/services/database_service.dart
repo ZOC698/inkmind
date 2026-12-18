@@ -25,7 +25,10 @@ class DatabaseService {
     return database;
   }
 
-  Future<void> init({String? customPath}) async {
+  Future<void> init({
+    String? customPath,
+    DatabaseFactory? factoryOverride,
+  }) async {
     if (_db != null) return;
     final String dbPath;
     if (customPath != null) {
@@ -35,7 +38,8 @@ class DatabaseService {
       dbPath = p.join(dir.path, 'inkmind_v2.db');
     }
 
-    _db = await databaseFactoryFfi.openDatabase(
+    final factory = factoryOverride ?? databaseFactoryFfi;
+    _db = await factory.openDatabase(
       dbPath,
       options: OpenDatabaseOptions(
         version: currentSchemaVersion,

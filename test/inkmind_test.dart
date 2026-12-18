@@ -106,7 +106,10 @@ void main() {
         secretStore: MemorySecretStore(),
       );
       await DatabaseService.instance.closeForTest();
-      await DatabaseService.instance.init(customPath: inMemoryDatabasePath);
+      await DatabaseService.instance.init(
+        customPath: inMemoryDatabasePath,
+        factoryOverride: databaseFactoryFfiNoIsolate,
+      );
     });
 
     tearDown(() async {
@@ -427,7 +430,10 @@ void main() {
     setUp(() async {
       tmpRoot = await Directory.systemTemp.createTemp('inkmind_lib_');
       await DatabaseService.instance.closeForTest();
-      await DatabaseService.instance.init(customPath: inMemoryDatabasePath);
+      await DatabaseService.instance.init(
+        customPath: inMemoryDatabasePath,
+        factoryOverride: databaseFactoryFfiNoIsolate,
+      );
     });
 
     tearDown(() async {
@@ -935,7 +941,10 @@ void main() {
     testWidgets('AiSidebar displays all 5 modes without clipping and renders Markdown + LaTeX history',
         (tester) async {
       await DatabaseService.instance.closeForTest();
-      await DatabaseService.instance.init(customPath: inMemoryDatabasePath);
+      await DatabaseService.instance.init(
+        customPath: inMemoryDatabasePath,
+        factoryOverride: databaseFactoryFfiNoIsolate,
+      );
       final now = DateTime.now().millisecondsSinceEpoch;
       final doc = await DatabaseService.instance.upsertDocument(
         id: 'doc-md',
