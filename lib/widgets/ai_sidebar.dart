@@ -434,21 +434,30 @@ class _AiSidebarState extends State<AiSidebar> {
                     color: c.textPrimary,
                   ),
                 ),
-                const Spacer(),
-                Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: c.surfaceSubtle,
-                    borderRadius: BorderRadius.circular(5),
-                  ),
-                  child: Text(
-                    pageMeta,
-                    style: TextStyle(
-                      fontSize: 11,
-                      fontWeight: FontWeight.w500,
-                      color: c.textSecondary,
-                      fontFeatures: InkMindTheme.tabularFigures,
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 7,
+                        vertical: 3,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(5),
+                      ),
+                      child: Text(
+                        pageMeta,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w500,
+                          color: c.textSecondary,
+                          fontFeatures: InkMindTheme.tabularFigures,
+                        ),
+                      ),
                     ),
                   ),
                 ),
