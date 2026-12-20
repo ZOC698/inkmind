@@ -1,19 +1,30 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
-import 'package:path/path.dart' as p;
 import 'package:pdfrx/pdfrx.dart';
 import 'package:uuid/uuid.dart';
+import '../brushes/brush_preset.dart';
+import '../brushes/brush_tip_cache.dart';
 import '../models/ai_mode.dart';
 import '../models/memory_item.dart';
 import '../models/stroke.dart';
 import '../services/database_service.dart';
+import '../services/document_library_service.dart';
 import '../services/gemini_service.dart';
 import '../services/memory_service.dart';
+import '../services/page_stroke_manager.dart';
+import '../theme/inkmind_theme.dart';
 import '../widgets/ai_sidebar.dart';
+import '../widgets/brush_library_sheet.dart';
+import '../widgets/canvas_brush_sliders.dart';
+import '../widgets/color_picker_dialog.dart';
+import '../widgets/floating_ink_toolbar.dart';
 import '../widgets/ink_overlay.dart';
+import '../widgets/library_view.dart';
+import '../widgets/skin_picker_sheet.dart';
 
 class WorkspaceScreen extends StatefulWidget {
   const WorkspaceScreen({super.key});
@@ -22,15 +33,19 @@ class WorkspaceScreen extends StatefulWidget {
   State<WorkspaceScreen> createState() => _WorkspaceScreenState();
 }
 
-class _WorkspaceScreenState extends State<WorkspaceScreen> {
+class _WorkspaceScreenState extends State<WorkspaceScreen>
+    with WidgetsBindingObserver {
   static const _uuid = Uuid();
 
   final PdfViewerController _pdfController = PdfViewerController();
   final GlobalKey _viewerBoundaryKey = GlobalKey();
+  late final PageStrokeManager _strokeManager;
 
   List<ProjectSpace> _projects = [];
+  List<PdfDocumentRecord> _recentDocs = [];
   ProjectSpace? _currentProject;
   PdfDocumentRecord? _currentDoc;
+  String? _currentPdfPath;
   PdfDocument? _loadedPdfDoc;
 
   int _currentPage = 1;
@@ -38,45 +53,60 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   int _indexedPages = 0;
   int _memoryCount = 0;
 
-  // Tool states (on iPadOS, stylusOnlyMode defaults ON so Apple Pencil writes
-  // while fingers naturally scroll & pinch-zoom PDF pages).
+  // Tool & Procreate-style brush states (pen/art brush and highlighter keep independent settings)
   InkTool _activeTool = InkTool.pen;
-  Color _activeColor = const Color(0xFF1E293B);
-  double _strokeWidthRatio = 0.0038;
+  ActiveBrushSettings _brushSettings =
+      ActiveBrushSettings.fromPreset(BrushCatalog.byId('technical_pen'));
+  ActiveBrushSettings _highlighterSettings =
+      ActiveBrushSettings.fromPreset(BrushCatalog.byId('highlighter'));
+  EraserMode _eraserMode = EraserMode.wholeStroke;
+  Color _activeColor = FloatingInkToolbar.palette.first.$2;
   bool _stylusOnlyMode = InkOverlay.defaultStylusOnly;
   bool _showAiSidebar = true;
+  bool _showLibraryHome = true;
   bool _isIndexingPage = false;
-
-  // Per-page stroke cache + undo history
-  final Map<int, List<InkStroke>> _pageStrokes = {};
-  final Map<int, List<List<InkStroke>>> _undoStack = {};
-
-  static const _palette = [
-    Color(0xFF1E293B),
-    Color(0xFFDC2626),
-    Color(0xFF2563EB),
-    Color(0xFF16A34A),
-    Color(0xFFFACC15),
-  ];
-
-  static const _widthPresets = [
-    ('细', 0.0024),
-    ('中', 0.0038),
-    ('粗', 0.0062),
-  ];
+  bool _isImportingPdf = false;
+  double _sidebarWidth = 380;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(BrushTipCache.instance.ensureLoaded());
+    _strokeManager = PageStrokeManager(
+      onChanged: () {
+        if (mounted) setState(() {});
+      },
+    );
     _loadInitialState();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden) {
+      unawaited(_strokeManager.flushAll());
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    unawaited(_strokeManager.flushAll());
+    _strokeManager.dispose();
+    super.dispose();
   }
 
   Future<void> _loadInitialState() async {
     final projects = await DatabaseService.instance.getProjects();
+    final recentDocs = await DatabaseService.instance.getRecentDocuments();
     final count = await DatabaseService.instance.countMemoryChunks();
     if (mounted) {
       setState(() {
         _projects = projects;
+        _recentDocs = recentDocs;
         _currentProject = projects.isNotEmpty ? projects.first : null;
         _memoryCount = count;
       });
@@ -88,18 +118,27 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     if (mounted) setState(() => _memoryCount = count);
   }
 
+  Future<void> _refreshRecentDocs() async {
+    final docs = await DatabaseService.instance.getRecentDocuments();
+    if (mounted) setState(() => _recentDocs = docs);
+  }
+
   Future<void> _createProjectDialog() async {
     final ctrl = TextEditingController();
     final name = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('新建项目空间'),
-        content: TextField(
-          controller: ctrl,
-          autofocus: true,
-          decoration: const InputDecoration(
-            labelText: '项目名称',
-            hintText: '例如：2027 考研数学 / 电路原理',
+        content: SizedBox(
+          width: 380,
+          child: TextField(
+            controller: ctrl,
+            autofocus: true,
+            onSubmitted: (v) => Navigator.pop(ctx, v.trim()),
+            decoration: const InputDecoration(
+              labelText: '项目名称',
+              hintText: '例如：2027 考研数学 / 电路原理',
+            ),
           ),
         ),
         actions: [
@@ -114,6 +153,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
         ],
       ),
     );
+    ctrl.dispose();
     if (name == null || name.isEmpty) return;
 
     final created = await DatabaseService.instance.createProject(
@@ -121,47 +161,116 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       name: name,
     );
     final projects = await DatabaseService.instance.getProjects();
-    if (_currentDoc != null) {
+    final moveCurrent = !_showLibraryHome && _currentDoc != null;
+    if (moveCurrent) {
       await DatabaseService.instance.updateDocumentProject(
         _currentDoc!.id,
         created.id,
       );
+      _currentDoc = _currentDoc!.copyWith(projectId: created.id);
     }
+    await _refreshRecentDocs();
     if (mounted) {
       setState(() {
         _projects = projects;
         _currentProject = created;
       });
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            moveCurrent
+                ? '已新建项目「${created.name}」并将当前文档移入该项目'
+                : '已新建项目「${created.name}」',
+          ),
+        ),
+      );
     }
   }
 
   Future<void> _pickPdf() async {
-    final result = await FilePicker.platform.pickFiles(
+    if (_isImportingPdf) return;
+    final picked = await FilePicker.pickFile(
       type: FileType.custom,
       allowedExtensions: ['pdf'],
     );
-    final path = result?.files.single.path;
-    if (path == null) return;
+    if (picked == null) return;
 
-    final projectId =
-        _currentProject?.id ?? DatabaseService.defaultProjectId;
-    final record = await DatabaseService.instance.upsertDocument(
-      id: _uuid.v4(),
-      projectId: projectId,
-      title: p.basename(path),
-      filePath: path,
-    );
+    setState(() => _isImportingPdf = true);
+    try {
+      final projectId =
+          _currentProject?.id ?? DatabaseService.defaultProjectId;
+      final imported = await DocumentLibraryService.instance.importFromByteStream(
+        byteStream: picked.readAsByteStream(),
+        displayTitle: picked.name,
+        projectId: projectId,
+        legacySourcePath: picked.path,
+      );
 
+      await _openDocumentRecord(
+        imported.record,
+        resolvedPathOverride: imported.resolvedPath,
+      );
+
+      if (mounted && imported.existedInLibrary) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('已匹配书库中的已有文档，笔记与记忆已恢复：${imported.record.title}'),
+          ),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('导入 PDF 失败：$e')),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isImportingPdf = false);
+    }
+  }
+
+  Future<void> _openDocumentRecord(
+    PdfDocumentRecord record, {
+    String? resolvedPathOverride,
+  }) async {
+    final resolvedPath = resolvedPathOverride ??
+        await DocumentLibraryService.instance.resolveDocumentPath(record);
+
+    if (resolvedPath == null) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '找不到文件「${record.title}」，请点击「导入 PDF」重新导入原文件（内容一致会自动恢复全部笔记）',
+            ),
+          ),
+        );
+      }
+      return;
+    }
+
+    await _strokeManager.setDocument(record.id);
     final alreadyIndexed =
         await DatabaseService.instance.countIndexedDocumentPages(record.id);
+    final targetPage = record.lastPage < 1 ? 1 : record.lastPage;
+    unawaited(_strokeManager.ensurePageLoaded(targetPage));
 
+    final matchingProject = _projects.cast<ProjectSpace?>().firstWhere(
+          (proj) => proj?.id == record.projectId,
+          orElse: () => _currentProject,
+        );
+
+    await _refreshRecentDocs();
+    if (!mounted) return;
     setState(() {
       _currentDoc = record;
-      _currentPage = record.lastPage;
+      _currentPdfPath = resolvedPath;
+      _loadedPdfDoc = null;
+      _currentProject = matchingProject;
+      _currentPage = targetPage;
       _totalPages = record.totalPages;
       _indexedPages = alreadyIndexed;
-      _pageStrokes.clear();
-      _undoStack.clear();
+      _showLibraryHome = false;
     });
   }
 
@@ -208,50 +317,11 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             totalPages: total,
             indexedPages: indexed,
           );
+          unawaited(_refreshRecentDocs());
         }
         await Future<void>.delayed(const Duration(milliseconds: 12));
       }
     }
-  }
-
-  Future<void> _ensurePageStrokesLoaded(int pageNumber) async {
-    final doc = _currentDoc;
-    if (doc == null || _pageStrokes.containsKey(pageNumber)) return;
-    final loaded = await DatabaseService.instance.loadPageStrokes(
-      doc.id,
-      pageNumber,
-    );
-    if (mounted) {
-      setState(() {
-        _pageStrokes[pageNumber] = loaded;
-      });
-    }
-  }
-
-  void _updatePageStrokes(int pageNumber, List<InkStroke> updated) {
-    final doc = _currentDoc;
-    if (doc == null) return;
-    final prev = _pageStrokes[pageNumber] ?? const [];
-    _undoStack.putIfAbsent(pageNumber, () => []).add(List.of(prev));
-    if (_undoStack[pageNumber]!.length > 40) {
-      _undoStack[pageNumber]!.removeAt(0);
-    }
-
-    setState(() {
-      _pageStrokes[pageNumber] = updated;
-    });
-    DatabaseService.instance.savePageStrokes(doc.id, pageNumber, updated);
-  }
-
-  void _undoCurrentPage() {
-    final doc = _currentDoc;
-    final stack = _undoStack[_currentPage];
-    if (doc == null || stack == null || stack.isEmpty) return;
-    final previous = stack.removeLast();
-    setState(() {
-      _pageStrokes[_currentPage] = previous;
-    });
-    DatabaseService.instance.savePageStrokes(doc.id, _currentPage, previous);
   }
 
   Future<String> _extractCurrentPageText() async {
@@ -309,6 +379,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
           SnackBar(content: Text('已将第 $_currentPage 页写入项目记忆（新增 $count 条切片）')),
         );
       }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('写入记忆失败：$e')),
+        );
+      }
     } finally {
       if (mounted) setState(() => _isIndexingPage = false);
     }
@@ -319,219 +395,639 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     final keyCtrl = TextEditingController(text: current.apiKey);
     final modelCtrl = TextEditingController(text: current.chatModel);
     final baseCtrl = TextEditingController(text: current.baseUrl);
+    bool autoSaveQa = current.autoSaveQaToMemory;
+    ThemeMode selectedTheme = InkMindThemeController.instance.mode.value;
+    InkMindSkin selectedSkin = InkMindThemeController.instance.skin.value;
 
-    if (!mounted) return;
+    if (!mounted) {
+      keyCtrl.dispose();
+      modelCtrl.dispose();
+      baseCtrl.dispose();
+      return;
+    }
+
     await showDialog<void>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('AI 与记忆设置'),
-        content: SizedBox(
-          width: 420,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextField(
-                controller: keyCtrl,
-                obscureText: true,
-                decoration: const InputDecoration(
-                  labelText: 'Gemini API Key (BYOK)',
-                  hintText: 'AIza...',
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) {
+          final c = InkMindColors.of(ctx);
+          return AlertDialog(
+            title: const Text('设置'),
+            content: SizedBox(
+              width: 440,
+              child: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '界面外观',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Row(
+                        children: [
+                          for (final item in const [
+                            (ThemeMode.system, '跟随系统'),
+                            (ThemeMode.light, '浅色极简'),
+                            (ThemeMode.dark, '暗夜极简'),
+                          ])
+                            Expanded(
+                              child: GestureDetector(
+                                onTap: () {
+                                  setDialogState(() => selectedTheme = item.$1);
+                                  unawaited(InkMindThemeController.instance
+                                      .setMode(item.$1));
+                                },
+                                child: Container(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 6),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: selectedTheme == item.$1
+                                        ? c.segmentedThumb
+                                        : Colors.transparent,
+                                    borderRadius:
+                                        BorderRadius.circular(InkMindRadius.sm),
+                                  ),
+                                  child: Text(
+                                    item.$2,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: selectedTheme == item.$1
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: selectedTheme == item.$1
+                                          ? c.textPrimary
+                                          : c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '视觉皮肤',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Row(
+                        children: [
+                          for (final skin in InkMindSkin.values)
+                            Expanded(
+                              child: GestureDetector(
+                                onTap: () {
+                                  setDialogState(() => selectedSkin = skin);
+                                  unawaited(InkMindThemeController.instance
+                                      .setSkin(skin));
+                                },
+                                child: Container(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 6),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: selectedSkin == skin
+                                        ? c.segmentedThumb
+                                        : Colors.transparent,
+                                    borderRadius:
+                                        BorderRadius.circular(InkMindRadius.sm),
+                                  ),
+                                  child: Text(
+                                    skin.label,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: selectedSkin == skin
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: selectedSkin == skin
+                                          ? c.textPrimary
+                                          : c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 18),
+                    Text(
+                      'AI 模型与凭据（OS 级安全加密存储）',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: keyCtrl,
+                      obscureText: true,
+                      decoration: const InputDecoration(
+                        labelText: 'Gemini API Key (BYOK)',
+                        hintText: 'AIza...',
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: modelCtrl,
+                      decoration: const InputDecoration(
+                        labelText: '对话模型 ID',
+                        hintText: GeminiConfig.defaultChatModel,
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    TextField(
+                      controller: baseCtrl,
+                      decoration: const InputDecoration(
+                        labelText: 'API Base URL（可选代理）',
+                      ),
+                    ),
+                    const SizedBox(height: 14),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(InkMindRadius.md),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: SwitchListTile(
+                        contentPadding: EdgeInsets.zero,
+                        title: Text(
+                          '自动沉淀问答到项目记忆',
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w500,
+                            color: c.textPrimary,
+                          ),
+                        ),
+                        subtitle: Text(
+                          '关闭时仅在点击「归档记忆」后写入长期记忆',
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            color: c.textSecondary,
+                          ),
+                        ),
+                        value: autoSaveQa,
+                        onChanged: (v) => setDialogState(() => autoSaveQa = v),
+                      ),
+                    ),
+                  ],
                 ),
               ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: modelCtrl,
-                decoration: const InputDecoration(
-                  labelText: '对话模型 ID',
-                  hintText: 'gemini-2.5-flash',
-                ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('取消'),
               ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: baseCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'API Base URL（可选代理）',
-                ),
+              FilledButton(
+                onPressed: () async {
+                  await GeminiService.instance.saveConfig(
+                    apiKey: keyCtrl.text,
+                    chatModel: modelCtrl.text.isEmpty
+                        ? GeminiConfig.defaultChatModel
+                        : modelCtrl.text,
+                    baseUrl: baseCtrl.text,
+                    autoSaveQaToMemory: autoSaveQa,
+                  );
+                  if (ctx.mounted) Navigator.pop(ctx);
+                },
+                child: const Text('保存设置'),
               ),
             ],
+          );
+        },
+      ),
+    );
+    keyCtrl.dispose();
+    modelCtrl.dispose();
+    baseCtrl.dispose();
+  }
+
+  Widget _buildMainCanvas() {
+    final c = InkMindColors.of(context);
+    final doc = _currentDoc;
+    final pdfPath = _currentPdfPath;
+
+    if (_showLibraryHome || doc == null || pdfPath == null) {
+      return LibraryView(
+        projects: _projects,
+        documents: _recentDocs,
+        activeDocId: doc?.id,
+        memoryCount: _memoryCount,
+        isImporting: _isImportingPdf,
+        onOpenDocument: _openDocumentRecord,
+        onImportPdf: _pickPdf,
+        onCreateProject: _createProjectDialog,
+      );
+    }
+
+    return Container(
+      color: c.canvasBg,
+      child: Stack(
+        children: [
+          Positioned.fill(
+            child: RepaintBoundary(
+              key: _viewerBoundaryKey,
+              child: PdfViewer.file(
+                pdfPath,
+                key: ValueKey('pdf_${doc.id}'),
+                controller: _pdfController,
+                initialPageNumber: doc.lastPage < 1 ? 1 : doc.lastPage,
+                params: PdfViewerParams(
+                  backgroundColor: c.canvasBg,
+                  onDocumentChanged: (pdfDoc) {
+                    _loadedPdfDoc = pdfDoc;
+                    if (pdfDoc != null) {
+                      _indexWholeDocumentInBackground(doc, pdfDoc);
+                    }
+                  },
+                  onPageChanged: (pageNumber) {
+                    if (pageNumber == null) return;
+                    setState(() => _currentPage = pageNumber);
+                    unawaited(
+                      DatabaseService.instance.updateLastPage(doc.id, pageNumber),
+                    );
+                    unawaited(_strokeManager.ensurePageLoaded(pageNumber));
+                  },
+                  pageOverlaysBuilder: (context, pageRect, page) {
+                    unawaited(_strokeManager.ensurePageLoaded(page.pageNumber));
+                    return [
+                      Positioned.fill(
+                        child: InkOverlay(
+                          key: ValueKey('ink_${doc.id}_${page.pageNumber}'),
+                          strokes:
+                              _strokeManager.strokesForPage(page.pageNumber),
+                          activeTool: _activeTool,
+                          activeColor: _activeColor,
+                          strokeWidthRatio: _activeTool == InkTool.highlighter
+                              ? _highlighterSettings.widthRatio
+                              : _brushSettings.widthRatio,
+                          brushSettings: _activeTool == InkTool.highlighter
+                              ? _highlighterSettings
+                              : _brushSettings,
+                          eraserMode: _eraserMode,
+                          stylusOnlyMode: _stylusOnlyMode,
+                          onStrokesChanged: (updated) => _strokeManager
+                              .updatePageStrokes(page.pageNumber, updated),
+                        ),
+                      ),
+                    ];
+                  },
+                ),
+              ),
+            ),
           ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('取消'),
+
+          // Floating Studio Ink Dock anchored cleanly at top-center
+          Positioned(
+            top: InkMindSpace.sm,
+            left: InkMindSpace.sm,
+            right: InkMindSpace.sm,
+            child: Center(
+              child: FloatingInkToolbar(
+                activeTool: _activeTool,
+                brushSettings: _brushSettings,
+                eraserMode: _eraserMode,
+                activeColor: _activeColor,
+                strokeWidthRatio: _activeTool == InkTool.highlighter
+                    ? _highlighterSettings.widthRatio
+                    : _brushSettings.widthRatio,
+                stylusOnlyMode: _stylusOnlyMode,
+                canUndo: _strokeManager.canUndo(_currentPage),
+                canRedo: _strokeManager.canRedo(_currentPage),
+                onToolChanged: (t) => setState(() => _activeTool = t),
+                onOpenBrushLibrary: () => showBrushLibraryDialog(
+                  context: context,
+                  initialSettings: _activeTool == InkTool.highlighter
+                      ? _highlighterSettings
+                      : _brushSettings,
+                  activeColor: _activeColor,
+                  onChanged: (next) => setState(() {
+                    if (next.preset.isHighlighter) {
+                      _highlighterSettings = next;
+                      _activeTool = InkTool.highlighter;
+                    } else {
+                      _brushSettings = next;
+                      _activeTool = InkTool.pen;
+                    }
+                  }),
+                ),
+                onEraserModeChanged: (m) => setState(() => _eraserMode = m),
+                onColorChanged: (col) => setState(() => _activeColor = col),
+                onOpenColorPicker: () => showStudioColorPickerDialog(
+                  context: context,
+                  initialColor: _activeColor,
+                  onColorSelected: (col) => setState(() => _activeColor = col),
+                ),
+                onWidthChanged: (w) => setState(() {
+                  if (_activeTool == InkTool.highlighter) {
+                    _highlighterSettings =
+                        _highlighterSettings.copyWith(widthRatio: w);
+                  } else {
+                    _brushSettings = _brushSettings.copyWith(widthRatio: w);
+                  }
+                }),
+                onStylusOnlyChanged: (v) => setState(() => _stylusOnlyMode = v),
+                onUndo: () => _strokeManager.undo(_currentPage),
+                onRedo: () => _strokeManager.redo(_currentPage),
+              ),
+            ),
           ),
-          FilledButton(
-            onPressed: () async {
-              await GeminiService.instance.saveConfig(
-                apiKey: keyCtrl.text,
-                chatModel: modelCtrl.text.isEmpty
-                    ? 'gemini-2.5-flash'
-                    : modelCtrl.text,
-                baseUrl: baseCtrl.text,
-              );
-              if (ctx.mounted) Navigator.pop(ctx);
-            },
-            child: const Text('保存'),
-          ),
+
+          // Procreate-inspired left-edge vertical Size & Opacity sliders
+          if (_activeTool == InkTool.pen || _activeTool == InkTool.highlighter)
+            Positioned(
+              left: InkMindSpace.sm,
+              top: 72,
+              bottom: 24,
+              child: Center(
+                child: CanvasBrushSliders(
+                  settings: _activeTool == InkTool.highlighter
+                      ? _highlighterSettings
+                      : _brushSettings,
+                  activeColor: _activeColor,
+                  onWidthChanged: (w) => setState(() {
+                    if (_activeTool == InkTool.highlighter) {
+                      _highlighterSettings =
+                          _highlighterSettings.copyWith(widthRatio: w);
+                    } else {
+                      _brushSettings = _brushSettings.copyWith(widthRatio: w);
+                    }
+                  }),
+                  onOpacityChanged: (o) => setState(() {
+                    if (_activeTool == InkTool.highlighter) {
+                      _highlighterSettings =
+                          _highlighterSettings.copyWith(opacity: o);
+                    } else {
+                      _brushSettings = _brushSettings.copyWith(opacity: o);
+                    }
+                  }),
+                ),
+              ),
+            ),
         ],
       ),
     );
   }
 
-  Widget _buildPdfCanvas() {
-    final doc = _currentDoc;
-    if (doc == null) {
-      return Center(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Icon(
-              Icons.picture_as_pdf_outlined,
-              size: 64,
-              color: Theme.of(context).colorScheme.primary,
-            ),
-            const SizedBox(height: 12),
-            const Text('打开本地 PDF，Apple Pencil 直接书写，手指自然滚页缩放'),
-            const SizedBox(height: 16),
-            FilledButton.icon(
-              onPressed: _pickPdf,
-              icon: const Icon(Icons.folder_open),
-              label: const Text('打开 PDF 文件'),
-            ),
-          ],
-        ),
-      );
-    }
+  Widget _buildHeader(BuildContext context, bool isWide) {
+    final c = InkMindColors.of(context);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final hasDoc = _currentDoc != null;
+    final isReading = hasDoc && !_showLibraryHome;
 
-    return RepaintBoundary(
-      key: _viewerBoundaryKey,
-      child: PdfViewer.file(
-        doc.filePath,
-        controller: _pdfController,
-        params: PdfViewerParams(
-          onDocumentChanged: (pdfDoc) {
-            _loadedPdfDoc = pdfDoc;
-            if (pdfDoc != null) {
-              _indexWholeDocumentInBackground(doc, pdfDoc);
-            }
-          },
-          onPageChanged: (pageNumber) {
-            if (pageNumber == null) return;
-            setState(() => _currentPage = pageNumber);
-            DatabaseService.instance.updateLastPage(doc.id, pageNumber);
-            _ensurePageStrokesLoaded(pageNumber);
-          },
-          pageOverlaysBuilder: (context, pageRect, page) {
-            _ensurePageStrokesLoaded(page.pageNumber);
-            return [
-              Positioned.fill(
-                child: InkOverlay(
-                  key: ValueKey('ink_${doc.id}_${page.pageNumber}_$_stylusOnlyMode'),
-                  strokes: _pageStrokes[page.pageNumber] ?? const [],
-                  activeTool: _activeTool,
-                  activeColor: _activeColor,
-                  strokeWidthRatio: _strokeWidthRatio,
-                  stylusOnlyMode: _stylusOnlyMode,
-                  onStrokesChanged: (updated) =>
-                      _updatePageStrokes(page.pageNumber, updated),
+    return Container(
+      height: 48,
+      padding: const EdgeInsets.symmetric(horizontal: 12),
+      decoration: BoxDecoration(
+        color: c.surface,
+        border: Border(bottom: BorderSide(color: c.border)),
+      ),
+      child: Row(
+        children: [
+          // Brand / Home trigger
+          Tooltip(
+            message: isReading ? '返回本地书库' : 'InkMind 书库',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(InkMindRadius.sm),
+              onTap: hasDoc
+                  ? () => setState(() => _showLibraryHome = !_showLibraryHome)
+                  : null,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const InkMindBrandMark(size: 22),
+                    const SizedBox(width: 8),
+                    Text(
+                      'InkMind',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w700,
+                        letterSpacing: -0.3,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ],
                 ),
               ),
-            ];
-          },
-        ),
-      ),
-    );
-  }
+            ),
+          ),
 
-  @override
-  Widget build(BuildContext context) {
-    final isWide = MediaQuery.of(context).size.width >= 760;
-
-    return Scaffold(
-      appBar: AppBar(
-        titleSpacing: 12,
-        title: Row(
-          children: [
-            const Text('InkMind', style: TextStyle(fontWeight: FontWeight.w700)),
-            const SizedBox(width: 8),
-            PopupMenuButton<String>(
-              tooltip: '切换或新建项目空间（专用记忆隔离）',
-              onSelected: (value) async {
-                if (value == '__new__') {
-                  await _createProjectDialog();
-                  return;
-                }
-                final selected = _projects.firstWhere((p) => p.id == value);
-                if (_currentDoc != null) {
-                  await DatabaseService.instance.updateDocumentProject(
-                    _currentDoc!.id,
-                    selected.id,
-                  );
-                }
+          // Breadcrumb separator + Project Space selector
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 4),
+            child: Text(
+              '/',
+              style: TextStyle(fontSize: 14, color: c.borderStrong),
+            ),
+          ),
+          PopupMenuButton<String>(
+            tooltip: '切换或新建项目空间（项目记忆彼此隔离）',
+            onSelected: (value) async {
+              if (value == '__new__') {
+                await _createProjectDialog();
+                return;
+              }
+              final selected = _projects.firstWhere((p) => p.id == value);
+              if (isReading && _currentDoc != null) {
+                await DatabaseService.instance.updateDocumentProject(
+                  _currentDoc!.id,
+                  selected.id,
+                );
+                _currentDoc = _currentDoc!.copyWith(projectId: selected.id);
+              }
+              await _refreshRecentDocs();
+              if (mounted) {
                 setState(() => _currentProject = selected);
-              },
-              itemBuilder: (_) => [
-                for (final proj in _projects)
-                  PopupMenuItem(
-                    value: proj.id,
-                    child: Text(proj.name),
-                  ),
-                const PopupMenuDivider(),
-                const PopupMenuItem(
-                  value: '__new__',
+              }
+            },
+            itemBuilder: (_) => [
+              for (final proj in _projects)
+                PopupMenuItem(
+                  value: proj.id,
                   child: Row(
                     children: [
-                      Icon(Icons.add, size: 16),
-                      SizedBox(width: 6),
-                      Text('新建项目空间...'),
+                      Icon(
+                        proj.id == _currentProject?.id
+                            ? Icons.check_rounded
+                            : Icons.folder_outlined,
+                        size: 16,
+                        color: proj.id == _currentProject?.id
+                            ? c.accentText
+                            : c.textSecondary,
+                      ),
+                      const SizedBox(width: 8),
+                      Text(proj.name),
                     ],
                   ),
                 ),
-              ],
-              child: Chip(
-                label: Text(
-                  _currentProject?.name ?? '默认项目',
-                  style: const TextStyle(fontSize: 12),
-                ),
-                avatar: const Icon(Icons.folder_special_outlined, size: 15),
-                visualDensity: VisualDensity.compact,
-              ),
-            ),
-            if (_currentDoc != null) ...[
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  '${_currentDoc!.title} · P$_currentPage',
-                  overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.bodyMedium,
+              const PopupMenuDivider(),
+              const PopupMenuItem(
+                value: '__new__',
+                child: Row(
+                  children: [
+                    Icon(Icons.add_rounded, size: 16),
+                    SizedBox(width: 8),
+                    Text('新建项目空间…'),
+                  ],
                 ),
               ),
             ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    _currentProject?.name ?? '默认项目',
+                    style: TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w500,
+                      color: c.textSecondary,
+                    ),
+                  ),
+                  const SizedBox(width: 3),
+                  Icon(
+                    Icons.unfold_more_rounded,
+                    size: 14,
+                    color: c.textMuted,
+                  ),
+                ],
+              ),
+            ),
+          ),
+
+          // Active document breadcrumb & tabular page pill
+          if (isReading) ...[
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4),
+              child: Text(
+                '/',
+                style: TextStyle(fontSize: 14, color: c.borderStrong),
+              ),
+            ),
+            Expanded(
+              child: Row(
+                children: [
+                  Flexible(
+                    child: Text(
+                      _currentDoc!.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w600,
+                        color: c.textPrimary,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  Container(
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: c.surfaceSubtle,
+                      borderRadius: BorderRadius.circular(4),
+                    ),
+                    child: Text(
+                      _totalPages > 0
+                          ? 'P $_currentPage/$_totalPages'
+                          : 'P $_currentPage',
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                        fontFeatures: InkMindTheme.tabularFigures,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ] else
+            const Spacer(),
+
+          // Right-aligned compact utility actions
+          if (hasDoc)
+            _HeaderIconButton(
+              icon: isReading
+                  ? Icons.grid_view_rounded
+                  : Icons.menu_book_outlined,
+              tooltip: isReading ? '切换到本地书库' : '返回正在阅读的文档',
+              active: !isReading,
+              onTap: () => setState(() => _showLibraryHome = !_showLibraryHome),
+            ),
+          if (isReading) ...[
+            const SizedBox(width: 2),
+            _HeaderIconButton(
+              icon: Icons.upload_file_outlined,
+              tooltip: '导入 / 打开 PDF',
+              loading: _isImportingPdf,
+              onTap: _isImportingPdf ? null : _pickPdf,
+            ),
+            const SizedBox(width: 2),
+            _HeaderIconButton(
+              icon: Icons.bookmark_add_outlined,
+              tooltip: '将当前页写入项目记忆（共 $_memoryCount 条记忆）',
+              loading: _isIndexingPage,
+              onTap: _isIndexingPage ? null : _indexCurrentPageToMemory,
+            ),
           ],
-        ),
-        actions: [
-          IconButton(
-            tooltip: '打开 PDF',
-            onPressed: _pickPdf,
-            icon: const Icon(Icons.folder_open_outlined),
+          const SizedBox(width: 2),
+          _HeaderIconButton(
+            icon: Icons.palette_outlined,
+            tooltip: '切换皮肤与主题（${c.skin.label}）',
+            onTap: () => showSkinPickerDialog(context),
           ),
-          IconButton(
-            tooltip: '将当前页写入项目记忆（共 $_memoryCount 条记忆）',
-            onPressed: _currentDoc == null || _isIndexingPage
-                ? null
-                : _indexCurrentPageToMemory,
-            icon: _isIndexingPage
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  )
-                : const Icon(Icons.bookmark_add_outlined),
+          const SizedBox(width: 2),
+          _HeaderIconButton(
+            icon: isDark
+                ? Icons.light_mode_outlined
+                : Icons.dark_mode_outlined,
+            tooltip: isDark ? '切换浅色模式' : '切换暗夜模式',
+            onTap: () =>
+                InkMindThemeController.instance.toggleLightDark(context),
           ),
-          IconButton(
-            tooltip: '切换 AI 助手',
-            onPressed: () {
+          const SizedBox(width: 2),
+          _HeaderIconButton(
+            icon: Icons.auto_awesome_outlined,
+            tooltip: isWide
+                ? (_showAiSidebar ? '隐藏 AI 伴读栏' : '展开 AI 伴读栏')
+                : '打开 AI 伴读助手',
+            active: isWide && _showAiSidebar,
+            onTap: () {
               if (isWide) {
                 setState(() => _showAiSidebar = !_showAiSidebar);
               } else {
@@ -539,7 +1035,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                   context: context,
                   isScrollControlled: true,
                   builder: (_) => SizedBox(
-                    height: MediaQuery.of(context).size.height * 0.78,
+                    height: MediaQuery.of(context).size.height * 0.80,
                     child: AiSidebar(
                       currentDoc: _currentDoc,
                       currentProject: _currentProject,
@@ -548,123 +1044,196 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       indexedPages: _indexedPages,
                       onExtractCurrentPageText: _extractCurrentPageText,
                       onCapturePageSnapshot: _captureViewerSnapshot,
+                      onMemoryUpdated: _refreshMemoryCount,
                     ),
                   ),
                 );
               }
             },
-            icon: const Icon(Icons.auto_awesome),
           ),
-          IconButton(
-            tooltip: 'AI 设置',
-            onPressed: _openSettingsDialog,
-            icon: const Icon(Icons.settings_outlined),
+          const SizedBox(width: 2),
+          _HeaderIconButton(
+            icon: Icons.tune_rounded,
+            tooltip: '外观与 AI 设置',
+            onTap: _openSettingsDialog,
           ),
         ],
       ),
-      body: Column(
-        children: [
-          _buildToolbar(),
-          Expanded(
-            child: Row(
-              children: [
-                Expanded(child: _buildPdfCanvas()),
-                if (isWide && _showAiSidebar)
-                  SizedBox(
-                    width: 360,
-                    child: AiSidebar(
-                      currentDoc: _currentDoc,
-                      currentProject: _currentProject,
-                      currentPage: _currentPage,
-                      totalPages: _totalPages,
-                      indexedPages: _indexedPages,
-                      onExtractCurrentPageText: _extractCurrentPageText,
-                      onCapturePageSnapshot: _captureViewerSnapshot,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final isWide = MediaQuery.of(context).size.width >= 820;
+
+    return Scaffold(
+      body: SafeArea(
+        child: Column(
+          children: [
+            _buildHeader(context, isWide),
+            Expanded(
+              child: Row(
+                children: [
+                  Expanded(child: _buildMainCanvas()),
+                  if (isWide) ...[
+                    if (_showAiSidebar)
+                      _SidebarResizeHandle(
+                        onDragDelta: (dx) {
+                          setState(() {
+                            _sidebarWidth =
+                                (_sidebarWidth - dx).clamp(320.0, 520.0);
+                          });
+                        },
+                      ),
+                    AnimatedContainer(
+                      duration: InkMindMotion.resolve(
+                        context,
+                        InkMindMotion.panel,
+                      ),
+                      curve: InkMindMotion.easeOut,
+                      width: _showAiSidebar ? _sidebarWidth : 48,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final showRail =
+                              !_showAiSidebar || constraints.maxWidth < 280;
+                          return AiSidebar(
+                            currentDoc: _currentDoc,
+                            currentProject: _currentProject,
+                            currentPage: _currentPage,
+                            totalPages: _totalPages,
+                            indexedPages: _indexedPages,
+                            collapsed: showRail,
+                            onToggleCollapse: () => setState(
+                              () => _showAiSidebar = !_showAiSidebar,
+                            ),
+                            onExtractCurrentPageText: _extractCurrentPageText,
+                            onCapturePageSnapshot: _captureViewerSnapshot,
+                            onMemoryUpdated: _refreshMemoryCount,
+                          );
+                        },
+                      ),
                     ),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _HeaderIconButton extends StatefulWidget {
+  final IconData icon;
+  final String tooltip;
+  final bool active;
+  final bool loading;
+  final VoidCallback? onTap;
+
+  const _HeaderIconButton({
+    required this.icon,
+    required this.tooltip,
+    this.active = false,
+    this.loading = false,
+    this.onTap,
+  });
+
+  @override
+  State<_HeaderIconButton> createState() => _HeaderIconButtonState();
+}
+
+class _HeaderIconButtonState extends State<_HeaderIconButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    final enabled = widget.onTap != null && !widget.loading;
+    return Tooltip(
+      message: widget.tooltip,
+      child: MouseRegion(
+        cursor: enabled ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: enabled ? widget.onTap : null,
+          child: AnimatedContainer(
+            duration: InkMindMotion.resolve(context, InkMindMotion.fast),
+            width: 32,
+            height: 32,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: widget.active
+                  ? c.surfaceSubtle
+                  : (enabled && _hovered)
+                      ? c.surfaceSubtle
+                      : Colors.transparent,
+              borderRadius: BorderRadius.circular(InkMindRadius.md),
+              border: widget.active ? Border.all(color: c.border) : null,
+            ),
+            child: widget.loading
+                ? SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      color: c.accent,
+                    ),
+                  )
+                : Icon(
+                    widget.icon,
+                    size: 18,
+                    color: widget.active
+                        ? c.textPrimary
+                        : enabled
+                            ? c.textSecondary
+                            : c.textMuted.withValues(alpha: 0.45),
                   ),
-              ],
-            ),
           ),
-        ],
+        ),
       ),
     );
   }
+}
 
-  Widget _buildToolbar() {
-    final cs = Theme.of(context).colorScheme;
-    return Container(
-      height: 52,
-      padding: const EdgeInsets.symmetric(horizontal: 10),
-      decoration: BoxDecoration(
-        color: cs.surfaceContainerLow,
-        border: Border(bottom: BorderSide(color: cs.outlineVariant)),
-      ),
-      child: ListView(
-        scrollDirection: Axis.horizontal,
-        children: [
-          _toolChip(InkTool.pan, Icons.pan_tool_outlined, '浏览'),
-          _toolChip(InkTool.pen, Icons.edit_outlined, '钢笔'),
-          _toolChip(InkTool.highlighter, Icons.highlight_outlined, '荧光笔'),
-          _toolChip(InkTool.eraser, Icons.auto_fix_normal_outlined, '橡皮'),
-          const VerticalDivider(width: 16, indent: 10, endIndent: 10),
-          for (final preset in _widthPresets)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 8),
-              child: ChoiceChip(
-                label: Text(preset.$1, style: const TextStyle(fontSize: 11.5)),
-                selected: (_strokeWidthRatio - preset.$2).abs() < 0.0005,
-                onSelected: (_) =>
-                    setState(() => _strokeWidthRatio = preset.$2),
-                visualDensity: VisualDensity.compact,
-              ),
-            ),
-          const VerticalDivider(width: 16, indent: 10, endIndent: 10),
-          for (final color in _palette)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 3),
-              child: GestureDetector(
-                onTap: () => setState(() => _activeColor = color),
-                child: CircleAvatar(
-                  radius: 12,
-                  backgroundColor: color,
-                  child: _activeColor == color
-                      ? const Icon(Icons.check, size: 14, color: Colors.white)
-                      : null,
-                ),
-              ),
-            ),
-          const VerticalDivider(width: 16, indent: 10, endIndent: 10),
-          Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 8),
-            child: FilterChip(
-              avatar: const Icon(Icons.draw_outlined, size: 15),
-              label: const Text('仅笔书写', style: TextStyle(fontSize: 11.5)),
-              tooltip: '开启后 Apple Pencil 写字，手指直接翻页缩放（防手掌误触）',
-              selected: _stylusOnlyMode,
-              onSelected: (v) => setState(() => _stylusOnlyMode = v),
-              visualDensity: VisualDensity.compact,
+class _SidebarResizeHandle extends StatefulWidget {
+  final ValueChanged<double> onDragDelta;
+
+  const _SidebarResizeHandle({required this.onDragDelta});
+
+  @override
+  State<_SidebarResizeHandle> createState() => _SidebarResizeHandleState();
+}
+
+class _SidebarResizeHandleState extends State<_SidebarResizeHandle> {
+  bool _hovered = false;
+  bool _dragging = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    final highlight = _hovered || _dragging;
+    return MouseRegion(
+      cursor: SystemMouseCursors.resizeColumn,
+      onEnter: (_) => setState(() => _hovered = true),
+      onExit: (_) => setState(() => _hovered = false),
+      child: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onHorizontalDragStart: (_) => setState(() => _dragging = true),
+        onHorizontalDragEnd: (_) => setState(() => _dragging = false),
+        onHorizontalDragCancel: () => setState(() => _dragging = false),
+        onHorizontalDragUpdate: (details) => widget.onDragDelta(details.delta.dx),
+        child: SizedBox(
+          width: 5,
+          child: Center(
+            child: AnimatedContainer(
+              duration: InkMindMotion.resolve(context, InkMindMotion.fast),
+              width: highlight ? 2 : 1,
+              color: highlight ? c.accent : c.border,
             ),
           ),
-          IconButton(
-            tooltip: '撤销上一笔',
-            onPressed: _undoCurrentPage,
-            icon: const Icon(Icons.undo_rounded),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _toolChip(InkTool tool, IconData icon, String label) {
-    final selected = _activeTool == tool;
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 7),
-      child: ChoiceChip(
-        avatar: Icon(icon, size: 16),
-        label: Text(label, style: const TextStyle(fontSize: 12)),
-        selected: selected,
-        onSelected: (_) => setState(() => _activeTool = tool),
-        visualDensity: VisualDensity.compact,
+        ),
       ),
     );
   }

@@ -1,11 +1,20 @@
 import 'dart:convert';
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 enum InkTool {
   pan,
   pen,
   highlighter,
   eraser,
+}
+
+enum EraserMode {
+  wholeStroke('整笔擦除'),
+  partial('局部擦除'),
+  highlighterOnly('只擦荧光笔');
+
+  final String label;
+  const EraserMode(this.label);
 }
 
 /// A single point stored in normalized page coordinates [0.0, 1.0]
@@ -39,40 +48,71 @@ class NormalizedPoint {
 class InkStroke {
   final String id;
   final InkTool tool;
+  final String brushId;
   final int colorValue;
   final double widthRatio; // Relative to page width (e.g. 0.004)
+  final double opacity; // 0.05..1.0
+  final double? thinningOverride;
+  final double? streamlineOverride;
+  final double? grainOverride;
   final List<NormalizedPoint> points;
   final bool isStylus;
 
   const InkStroke({
     required this.id,
     required this.tool,
+    String? brushId,
     required this.colorValue,
     required this.widthRatio,
+    this.opacity = 1.0,
+    this.thinningOverride,
+    this.streamlineOverride,
+    this.grainOverride,
     required this.points,
     this.isStylus = false,
-  });
+  }) : brushId = brushId ??
+            (tool == InkTool.highlighter ? 'highlighter' : 'technical_pen');
 
   Color get color => Color(colorValue);
 
   InkStroke copyWith({
+    String? id,
+    InkTool? tool,
+    String? brushId,
+    int? colorValue,
+    double? widthRatio,
+    double? opacity,
+    double? thinningOverride,
+    double? streamlineOverride,
+    double? grainOverride,
     List<NormalizedPoint>? points,
+    bool? isStylus,
   }) {
     return InkStroke(
-      id: id,
-      tool: tool,
-      colorValue: colorValue,
-      widthRatio: widthRatio,
+      id: id ?? this.id,
+      tool: tool ?? this.tool,
+      brushId: brushId ?? this.brushId,
+      colorValue: colorValue ?? this.colorValue,
+      widthRatio: widthRatio ?? this.widthRatio,
+      opacity: opacity ?? this.opacity,
+      thinningOverride: thinningOverride ?? this.thinningOverride,
+      streamlineOverride: streamlineOverride ?? this.streamlineOverride,
+      grainOverride: grainOverride ?? this.grainOverride,
       points: points ?? this.points,
-      isStylus: isStylus,
+      isStylus: isStylus ?? this.isStylus,
     );
   }
 
   Map<String, dynamic> toJson() => {
         'id': id,
         'tool': tool.name,
+        'brushId': brushId,
         'color': colorValue,
         'widthRatio': widthRatio,
+        if ((opacity - 1.0).abs() > 0.001) 'opacity': opacity,
+        if (thinningOverride != null) 'thinning': thinningOverride,
+        if (streamlineOverride != null) 'streamline': streamlineOverride,
+        if (grainOverride != null) 'grain': grainOverride,
         'isStylus': isStylus,
         'points': points.map((p) => p.toJson()).toList(),
       };
@@ -83,11 +123,22 @@ class InkStroke {
       (e) => e.name == toolName,
       orElse: () => InkTool.pen,
     );
+    final rawBrushId = json['brushId'] as String?;
+    final brushId = (rawBrushId != null && rawBrushId.isNotEmpty)
+        ? rawBrushId
+        : (tool == InkTool.highlighter ? 'highlighter' : 'technical_pen');
+
     return InkStroke(
       id: json['id'] as String,
       tool: tool,
+      brushId: brushId,
       colorValue: json['color'] as int,
       widthRatio: (json['widthRatio'] as num).toDouble(),
+      opacity: (json['opacity'] as num?)?.toDouble() ??
+          (brushId == 'highlighter' ? 0.36 : 1.0),
+      thinningOverride: (json['thinning'] as num?)?.toDouble(),
+      streamlineOverride: (json['streamline'] as num?)?.toDouble(),
+      grainOverride: (json['grain'] as num?)?.toDouble(),
       isStylus: json['isStylus'] as bool? ?? false,
       points: (json['points'] as List<dynamic>)
           .map((e) => NormalizedPoint.fromJson(e as Map<String, dynamic>))

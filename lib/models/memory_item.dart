@@ -36,6 +36,8 @@ class PdfDocumentRecord {
   final String projectId;
   final String title;
   final String filePath;
+  final String? contentHash;
+  final String? relativePath;
   final int lastPage;
   final int totalPages;
   final int indexedPages;
@@ -46,17 +48,46 @@ class PdfDocumentRecord {
     this.projectId = 'default_project',
     required this.title,
     required this.filePath,
+    this.contentHash,
+    this.relativePath,
     this.lastPage = 1,
     this.totalPages = 0,
     this.indexedPages = 0,
     required this.updatedAt,
   });
 
+  PdfDocumentRecord copyWith({
+    String? projectId,
+    String? title,
+    String? filePath,
+    String? contentHash,
+    String? relativePath,
+    int? lastPage,
+    int? totalPages,
+    int? indexedPages,
+    int? updatedAt,
+  }) {
+    return PdfDocumentRecord(
+      id: id,
+      projectId: projectId ?? this.projectId,
+      title: title ?? this.title,
+      filePath: filePath ?? this.filePath,
+      contentHash: contentHash ?? this.contentHash,
+      relativePath: relativePath ?? this.relativePath,
+      lastPage: lastPage ?? this.lastPage,
+      totalPages: totalPages ?? this.totalPages,
+      indexedPages: indexedPages ?? this.indexedPages,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
   Map<String, dynamic> toMap() => {
         'id': id,
         'project_id': projectId,
         'title': title,
         'file_path': filePath,
+        'content_hash': contentHash,
+        'relative_path': relativePath,
         'last_page': lastPage,
         'total_pages': totalPages,
         'indexed_pages': indexedPages,
@@ -69,6 +100,8 @@ class PdfDocumentRecord {
       projectId: map['project_id'] as String? ?? 'default_project',
       title: map['title'] as String,
       filePath: map['file_path'] as String,
+      contentHash: map['content_hash'] as String?,
+      relativePath: map['relative_path'] as String?,
       lastPage: map['last_page'] as int? ?? 1,
       totalPages: map['total_pages'] as int? ?? 0,
       indexedPages: map['indexed_pages'] as int? ?? 0,

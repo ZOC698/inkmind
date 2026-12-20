@@ -1,26 +1,81 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/ai_mode.dart';
 import '../models/memory_item.dart';
 import 'memory_service.dart';
+import 'secret_storage.dart';
 
 class GeminiConfig {
+  static const defaultChatModel = 'gemini-2.5-flash';
+  static const defaultEmbeddingModel = 'gemini-embedding-001';
+  static const defaultBaseUrl = 'https://generativelanguage.googleapis.com';
+
   final String apiKey;
   final String chatModel;
   final String embeddingModel;
   final String baseUrl;
+  final bool autoSaveQaToMemory;
 
   const GeminiConfig({
     required this.apiKey,
-    this.chatModel = 'gemini-2.5-flash',
-    this.embeddingModel = 'gemini-embedding-001',
-    this.baseUrl = 'https://generativelanguage.googleapis.com',
+    this.chatModel = defaultChatModel,
+    this.embeddingModel = defaultEmbeddingModel,
+    this.baseUrl = defaultBaseUrl,
+    this.autoSaveQaToMemory = false,
   });
 
   bool get isConfigured => apiKey.trim().isNotEmpty;
+}
+
+enum GeminiErrorCode {
+  notConfigured,
+  cancelled,
+  timeout,
+  network,
+  httpError,
+}
+
+class GeminiApiException implements Exception {
+  final GeminiErrorCode code;
+  final String message;
+  final int? statusCode;
+
+  const GeminiApiException(
+    this.code,
+    this.message, {
+    this.statusCode,
+  });
+
+  @override
+  String toString() => message;
+}
+
+/// Cooperative cancellation handle for aborting an in-flight [GeminiService.streamChat].
+class GeminiCancelToken {
+  bool _cancelled = false;
+  void Function()? _onCancel;
+
+  bool get isCancelled => _cancelled;
+
+  void _attach(void Function() onCancel) {
+    if (_cancelled) {
+      onCancel();
+    } else {
+      _onCancel = onCancel;
+    }
+  }
+
+  void cancel() {
+    if (_cancelled) return;
+    _cancelled = true;
+    final cb = _onCancel;
+    _onCancel = null;
+    cb?.call();
+  }
 }
 
 class GeminiService {
@@ -30,14 +85,47 @@ class GeminiService {
   static const _kApiKey = 'gemini_api_key';
   static const _kChatModel = 'gemini_chat_model';
   static const _kBaseUrl = 'gemini_base_url';
+  static const _kAutoSaveQa = 'ai_auto_save_qa_memory';
+
+  static const Duration _embedTimeout = Duration(seconds: 15);
+  static const Duration _connectTimeout = Duration(seconds: 30);
+  static const Duration _chunkIdleTimeout = Duration(seconds: 60);
+
+  SecretStore _secretStore = const PlatformSecretStore();
+  http.Client Function() _clientFactory = http.Client.new;
+
+  /// Test-only hook to inject an in-memory [SecretStore] and/or mock HTTP client.
+  void configureForTest({
+    SecretStore? secretStore,
+    http.Client Function()? clientFactory,
+  }) {
+    if (secretStore != null) _secretStore = secretStore;
+    if (clientFactory != null) _clientFactory = clientFactory;
+  }
 
   Future<GeminiConfig> loadConfig() async {
     final prefs = await SharedPreferences.getInstance();
+    String? apiKey = await _secretStore.read(_kApiKey);
+
+    // One-time transparent migration from legacy plaintext SharedPreferences.
+    if (apiKey == null || apiKey.isEmpty) {
+      final legacyKey = prefs.getString(_kApiKey);
+      if (legacyKey != null && legacyKey.trim().isNotEmpty) {
+        apiKey = legacyKey.trim();
+        try {
+          await _secretStore.write(_kApiKey, apiKey);
+          await prefs.remove(_kApiKey);
+        } catch (_) {
+          // Keep legacy value only if secure storage is unavailable on host.
+        }
+      }
+    }
+
     return GeminiConfig(
-      apiKey: prefs.getString(_kApiKey) ?? '',
-      chatModel: prefs.getString(_kChatModel) ?? 'gemini-2.5-flash',
-      baseUrl: prefs.getString(_kBaseUrl) ??
-          'https://generativelanguage.googleapis.com',
+      apiKey: apiKey ?? '',
+      chatModel: prefs.getString(_kChatModel) ?? GeminiConfig.defaultChatModel,
+      baseUrl: prefs.getString(_kBaseUrl) ?? GeminiConfig.defaultBaseUrl,
+      autoSaveQaToMemory: prefs.getBool(_kAutoSaveQa) ?? false,
     );
   }
 
@@ -45,19 +133,38 @@ class GeminiService {
     required String apiKey,
     required String chatModel,
     String? baseUrl,
+    bool? autoSaveQaToMemory,
   }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_kApiKey, apiKey.trim());
-    await prefs.setString(_kChatModel, chatModel.trim());
+    final trimmedKey = apiKey.trim();
+    if (trimmedKey.isEmpty) {
+      await _secretStore.delete(_kApiKey);
+    } else {
+      await _secretStore.write(_kApiKey, trimmedKey);
+    }
+    // Always purge any legacy plaintext copy.
+    await prefs.remove(_kApiKey);
+
+    final normalizedModel = chatModel.trim().isEmpty
+        ? GeminiConfig.defaultChatModel
+        : chatModel.trim();
+    await prefs.setString(_kChatModel, normalizedModel);
+
     if (baseUrl != null && baseUrl.trim().isNotEmpty) {
       await prefs.setString(
         _kBaseUrl,
         baseUrl.trim().replaceAll(RegExp(r'/+$'), ''),
       );
     }
+    if (autoSaveQaToMemory != null) {
+      await prefs.setBool(_kAutoSaveQa, autoSaveQaToMemory);
+    }
   }
 
   /// Generates a 768-dim Matryoshka text embedding via gemini-embedding-001.
+  ///
+  /// Returns `null` on offline / timeout / HTTP failures so callers gracefully
+  /// fall back to local SQLite FTS5 retrieval instead of failing the request.
   Future<List<double>?> embedText(String text) async {
     final config = await loadConfig();
     if (!config.isConfigured || text.trim().isEmpty) return null;
@@ -66,34 +173,52 @@ class GeminiService {
       '${config.baseUrl}/v1beta/models/${config.embeddingModel}:embedContent',
     );
 
-    final response = await http.post(
-      uri,
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': config.apiKey,
-      },
-      body: jsonEncode({
-        'model': 'models/${config.embeddingModel}',
-        'content': {
-          'parts': [
-            {'text': text.trim()},
-          ],
-        },
-        'outputDimensionality': 768,
-      }),
-    );
+    final client = _clientFactory();
+    try {
+      final response = await client
+          .post(
+            uri,
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': config.apiKey,
+            },
+            body: jsonEncode({
+              'model': 'models/${config.embeddingModel}',
+              'content': {
+                'parts': [
+                  {'text': text.trim()},
+                ],
+              },
+              'outputDimensionality': 768,
+            }),
+          )
+          .timeout(_embedTimeout);
 
-    if (response.statusCode != 200) {
+      if (response.statusCode != 200) {
+        return null;
+      }
+
+      final decoded = jsonDecode(response.body) as Map<String, dynamic>;
+      final values = decoded['embedding']?['values'] as List<dynamic>?;
+      if (values == null) return null;
+      return values.map((e) => (e as num).toDouble()).toList();
+    } on TimeoutException {
       return null;
+    } on SocketException {
+      return null;
+    } on http.ClientException {
+      return null;
+    } on FormatException {
+      return null;
+    } finally {
+      client.close();
     }
-
-    final decoded = jsonDecode(response.body) as Map<String, dynamic>;
-    final values = decoded['embedding']?['values'] as List<dynamic>?;
-    if (values == null) return null;
-    return values.map((e) => (e as num).toDouble()).toList();
   }
 
   /// Streams an effortless full-screen + cross-page + dual-memory response.
+  ///
+  /// Throws [GeminiApiException] on configuration, cancellation, network,
+  /// timeout, or HTTP errors so callers never treat error text as a real answer.
   Stream<String> streamChat({
     required String userQuestion,
     required AiMode mode,
@@ -106,11 +231,21 @@ class GeminiService {
     Uint8List? pageSnapshotPng,
     CrossPageBundle crossPageContext = const CrossPageBundle(),
     DualMemoryBundle dualMemories = const DualMemoryBundle(),
+    GeminiCancelToken? cancelToken,
   }) async* {
     final config = await loadConfig();
     if (!config.isConfigured) {
-      yield '请先点击右上角设置图标，填入你的 Gemini API Key。';
-      return;
+      throw const GeminiApiException(
+        GeminiErrorCode.notConfigured,
+        '请先点击右上角设置图标，填入你的 Gemini API Key。',
+      );
+    }
+
+    if (cancelToken?.isCancelled ?? false) {
+      throw const GeminiApiException(
+        GeminiErrorCode.cancelled,
+        '已取消生成。',
+      );
     }
 
     final systemBuffer = StringBuffer()
@@ -166,9 +301,11 @@ class GeminiService {
 
     final promptBuffer = StringBuffer();
     if (docTitle != null && currentPageNumber != null) {
-      final totalStr = (totalPages != null && totalPages > 0) ? '/$totalPages' : '';
+      final totalStr =
+          (totalPages != null && totalPages > 0) ? '/$totalPages' : '';
       final projStr = projectName != null ? ' | 项目：$projectName' : '';
-      promptBuffer.writeln('【当前阅读】$docTitle（第 $currentPageNumber$totalStr 页$projStr）');
+      promptBuffer
+          .writeln('【当前阅读】$docTitle（第 $currentPageNumber$totalStr 页$projStr）');
     }
 
     if (currentPageText != null && currentPageText.trim().isNotEmpty) {
@@ -223,18 +360,34 @@ class GeminiService {
         'contents': contents,
       });
 
-    final client = http.Client();
+    final client = _clientFactory();
+    cancelToken?._attach(client.close);
+
     try {
-      final streamed = await client.send(request);
+      final streamed = await client.send(request).timeout(_connectTimeout);
       if (streamed.statusCode != 200) {
-        final errBody = await streamed.stream.bytesToString();
-        yield '请求失败 (${streamed.statusCode})：$errBody';
-        return;
+        final errBody = await streamed.stream
+            .bytesToString()
+            .timeout(_connectTimeout, onTimeout: () => '');
+        throw GeminiApiException(
+          GeminiErrorCode.httpError,
+          '请求失败 (${streamed.statusCode})：$errBody',
+          statusCode: streamed.statusCode,
+        );
       }
 
-      await for (final line in streamed.stream
+      final lineStream = streamed.stream
           .transform(utf8.decoder)
-          .transform(const LineSplitter())) {
+          .transform(const LineSplitter())
+          .timeout(_chunkIdleTimeout);
+
+      await for (final line in lineStream) {
+        if (cancelToken?.isCancelled ?? false) {
+          throw const GeminiApiException(
+            GeminiErrorCode.cancelled,
+            '已取消生成。',
+          );
+        }
         if (!line.startsWith('data:')) continue;
         final payload = line.substring(5).trim();
         if (payload.isEmpty || payload == '[DONE]') continue;
@@ -253,9 +406,38 @@ class GeminiService {
             }
           }
         } catch (_) {
-          // Ignore partial or heartbeat SSE chunks
+          // Ignore partial or heartbeat SSE chunks.
         }
       }
+    } on GeminiApiException {
+      rethrow;
+    } on TimeoutException {
+      throw const GeminiApiException(
+        GeminiErrorCode.timeout,
+        '请求超时，请检查网络连接或 API 代理地址。',
+      );
+    } on SocketException catch (e) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const GeminiApiException(
+          GeminiErrorCode.cancelled,
+          '已取消生成。',
+        );
+      }
+      throw GeminiApiException(
+        GeminiErrorCode.network,
+        '网络连接失败：${e.message}',
+      );
+    } on http.ClientException catch (e) {
+      if (cancelToken?.isCancelled ?? false) {
+        throw const GeminiApiException(
+          GeminiErrorCode.cancelled,
+          '已取消生成。',
+        );
+      }
+      throw GeminiApiException(
+        GeminiErrorCode.network,
+        '网络请求异常：${e.message}',
+      );
     } finally {
       client.close();
     }
