@@ -1062,14 +1062,32 @@ void main() {
 
       expect(find.byType(FrostedFolderStrip), findsOneWidget);
       expect(find.text('全部文档'), findsOneWidget);
-      expect(find.text('线代讲义.pdf'), findsOneWidget);
-      expect(find.text('信号与系统.pdf'), findsOneWidget);
+      final gridFinder = find.byType(SliverGrid);
+      expect(
+        find.descendant(of: gridFinder, matching: find.text('线代讲义.pdf')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: gridFinder, matching: find.text('信号与系统.pdf')),
+        findsOneWidget,
+      );
 
       // Click the frosted folder for '电路原理'
-      await tester.tap(find.text('电路原理').first);
+      await tester.tap(
+        find.descendant(
+          of: find.byType(FrostedFolderStrip),
+          matching: find.text('电路原理'),
+        ),
+      );
       await tester.pumpAndSettle();
-      expect(find.text('信号与系统.pdf'), findsOneWidget);
-      expect(find.text('线代讲义.pdf'), findsNothing);
+      expect(
+        find.descendant(of: gridFinder, matching: find.text('信号与系统.pdf')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: gridFinder, matching: find.text('线代讲义.pdf')),
+        findsNothing,
+      );
     });
 
     testWidgets('SkinPickerDialog persists skin switches and AiSidebar collapsed rail expands on tap',
