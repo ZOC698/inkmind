@@ -19,6 +19,7 @@ import '../widgets/ai_sidebar.dart';
 import '../widgets/floating_ink_toolbar.dart';
 import '../widgets/ink_overlay.dart';
 import '../widgets/library_view.dart';
+import '../widgets/skin_picker_sheet.dart';
 
 class WorkspaceScreen extends StatefulWidget {
   const WorkspaceScreen({super.key});
@@ -387,6 +388,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
     final baseCtrl = TextEditingController(text: current.baseUrl);
     bool autoSaveQa = current.autoSaveQaToMemory;
     ThemeMode selectedTheme = InkMindThemeController.instance.mode.value;
+    InkMindSkin selectedSkin = InkMindThemeController.instance.skin.value;
 
     if (!mounted) {
       keyCtrl.dispose();
@@ -445,7 +447,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                   alignment: Alignment.center,
                                   decoration: BoxDecoration(
                                     color: selectedTheme == item.$1
-                                        ? c.surface
+                                        ? c.segmentedThumb
                                         : Colors.transparent,
                                     borderRadius:
                                         BorderRadius.circular(InkMindRadius.sm),
@@ -458,6 +460,62 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                                           ? FontWeight.w600
                                           : FontWeight.w500,
                                       color: selectedTheme == item.$1
+                                          ? c.textPrimary
+                                          : c.textSecondary,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 12),
+                    Text(
+                      '视觉皮肤',
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: c.textSecondary,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(3),
+                      decoration: BoxDecoration(
+                        color: c.surfaceSubtle,
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(color: c.border),
+                      ),
+                      child: Row(
+                        children: [
+                          for (final skin in InkMindSkin.values)
+                            Expanded(
+                              child: GestureDetector(
+                                onTap: () {
+                                  setDialogState(() => selectedSkin = skin);
+                                  unawaited(InkMindThemeController.instance
+                                      .setSkin(skin));
+                                },
+                                child: Container(
+                                  padding:
+                                      const EdgeInsets.symmetric(vertical: 6),
+                                  alignment: Alignment.center,
+                                  decoration: BoxDecoration(
+                                    color: selectedSkin == skin
+                                        ? c.segmentedThumb
+                                        : Colors.transparent,
+                                    borderRadius:
+                                        BorderRadius.circular(InkMindRadius.sm),
+                                  ),
+                                  child: Text(
+                                    skin.label,
+                                    style: TextStyle(
+                                      fontSize: 12.5,
+                                      fontWeight: selectedSkin == skin
+                                          ? FontWeight.w600
+                                          : FontWeight.w500,
+                                      color: selectedSkin == skin
                                           ? c.textPrimary
                                           : c.textSecondary,
                                     ),
@@ -869,6 +927,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
           ],
           const SizedBox(width: 2),
           _HeaderIconButton(
+            icon: Icons.palette_outlined,
+            tooltip: '切换皮肤与主题（${c.skin.label}）',
+            onTap: () => showSkinPickerDialog(context),
+          ),
+          const SizedBox(width: 2),
+          _HeaderIconButton(
             icon: isDark
                 ? Icons.light_mode_outlined
                 : Icons.dark_mode_outlined,
@@ -931,26 +995,42 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
               child: Row(
                 children: [
                   Expanded(child: _buildMainCanvas()),
-                  if (isWide && _showAiSidebar) ...[
-                    _SidebarResizeHandle(
-                      onDragDelta: (dx) {
-                        setState(() {
-                          _sidebarWidth =
-                              (_sidebarWidth - dx).clamp(320.0, 520.0);
-                        });
-                      },
-                    ),
-                    SizedBox(
-                      width: _sidebarWidth,
-                      child: AiSidebar(
-                        currentDoc: _currentDoc,
-                        currentProject: _currentProject,
-                        currentPage: _currentPage,
-                        totalPages: _totalPages,
-                        indexedPages: _indexedPages,
-                        onExtractCurrentPageText: _extractCurrentPageText,
-                        onCapturePageSnapshot: _captureViewerSnapshot,
-                        onMemoryUpdated: _refreshMemoryCount,
+                  if (isWide) ...[
+                    if (_showAiSidebar)
+                      _SidebarResizeHandle(
+                        onDragDelta: (dx) {
+                          setState(() {
+                            _sidebarWidth =
+                                (_sidebarWidth - dx).clamp(320.0, 520.0);
+                          });
+                        },
+                      ),
+                    AnimatedContainer(
+                      duration: InkMindMotion.resolve(
+                        context,
+                        InkMindMotion.panel,
+                      ),
+                      curve: InkMindMotion.easeOut,
+                      width: _showAiSidebar ? _sidebarWidth : 48,
+                      child: LayoutBuilder(
+                        builder: (context, constraints) {
+                          final showRail =
+                              !_showAiSidebar || constraints.maxWidth < 280;
+                          return AiSidebar(
+                            currentDoc: _currentDoc,
+                            currentProject: _currentProject,
+                            currentPage: _currentPage,
+                            totalPages: _totalPages,
+                            indexedPages: _indexedPages,
+                            collapsed: showRail,
+                            onToggleCollapse: () => setState(
+                              () => _showAiSidebar = !_showAiSidebar,
+                            ),
+                            onExtractCurrentPageText: _extractCurrentPageText,
+                            onCapturePageSnapshot: _captureViewerSnapshot,
+                            onMemoryUpdated: _refreshMemoryCount,
+                          );
+                        },
                       ),
                     ),
                   ],

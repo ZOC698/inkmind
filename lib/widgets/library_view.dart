@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/memory_item.dart';
 import '../theme/inkmind_theme.dart';
+import 'frosted_folder_stack.dart';
 
 /// Notion / Linear inspired Swiss Monochrome Document Library workspace.
 ///
@@ -68,12 +69,12 @@ class _LibraryViewState extends State<LibraryView> {
       for (final proj in widget.projects) proj.id: proj.name,
     };
 
-    return Container(
-      color: c.canvasBg,
+    return InkMindCanvasBackdrop(
       child: LayoutBuilder(
         builder: (context, constraints) {
           final isCompact = constraints.maxWidth < 640;
           final hPadding = isCompact ? InkMindSpace.md : InkMindSpace.xl;
+          final isEmptyLibrary = widget.documents.isEmpty;
 
           return CustomScrollView(
             slivers: [
@@ -88,64 +89,90 @@ class _LibraryViewState extends State<LibraryView> {
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      // Title + primary CTA row
-                      Wrap(
-                        spacing: InkMindSpace.md,
-                        runSpacing: InkMindSpace.sm,
-                        alignment: WrapAlignment.spaceBetween,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                '本地书库',
-                                style: Theme.of(context).textTheme.headlineSmall,
-                              ),
-                              const SizedBox(height: 4),
-                              Text(
-                                '${widget.documents.length} 份文档 · ${widget.projects.length} 个项目空间 · ${widget.memoryCount} 条长期记忆',
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  color: c.textSecondary,
-                                  fontFeatures: InkMindTheme.tabularFigures,
+                      // Full-width Title + flush-right actions row
+                      SizedBox(
+                        width: double.infinity,
+                        child: Wrap(
+                          spacing: InkMindSpace.md,
+                          runSpacing: InkMindSpace.sm,
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '本地书库',
+                                  style:
+                                      Theme.of(context).textTheme.headlineSmall,
                                 ),
-                              ),
-                            ],
-                          ),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              OutlinedButton.icon(
-                                onPressed: widget.onCreateProject,
-                                icon: const Icon(Icons.create_new_folder_outlined,
-                                    size: 16),
-                                label: const Text('新建项目'),
-                              ),
-                              const SizedBox(width: InkMindSpace.xs),
-                              FilledButton.icon(
-                                onPressed:
-                                    widget.isImporting ? null : widget.onImportPdf,
-                                icon: widget.isImporting
-                                    ? const SizedBox(
-                                        width: 14,
-                                        height: 14,
-                                        child: CircularProgressIndicator(
-                                          strokeWidth: 2,
-                                          color: Colors.white,
-                                        ),
-                                      )
-                                    : const Icon(Icons.add_rounded, size: 18),
-                                label: Text(
-                                  widget.isImporting ? '正在导入…' : '导入 PDF',
+                                const SizedBox(height: 4),
+                                Text(
+                                  '${widget.documents.length} 份文档 · ${widget.projects.length} 个项目空间 · ${widget.memoryCount} 条长期记忆',
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    color: c.textSecondary,
+                                    fontFeatures: InkMindTheme.tabularFigures,
+                                  ),
                                 ),
-                              ),
-                            ],
-                          ),
-                        ],
+                              ],
+                            ),
+                            Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                OutlinedButton.icon(
+                                  onPressed: widget.onCreateProject,
+                                  icon: const Icon(
+                                    Icons.create_new_folder_outlined,
+                                    size: 16,
+                                  ),
+                                  label: const Text('新建项目'),
+                                ),
+                                if (!isEmptyLibrary) ...[
+                                  const SizedBox(width: InkMindSpace.xs),
+                                  FilledButton.icon(
+                                    onPressed: widget.isImporting
+                                        ? null
+                                        : widget.onImportPdf,
+                                    icon: widget.isImporting
+                                        ? const SizedBox(
+                                            width: 14,
+                                            height: 14,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              color: Colors.white,
+                                            ),
+                                          )
+                                        : const Icon(
+                                            Icons.add_rounded,
+                                            size: 18,
+                                          ),
+                                    label: Text(
+                                      widget.isImporting
+                                          ? '正在导入…'
+                                          : '导入 PDF',
+                                    ),
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
                       const SizedBox(height: InkMindSpace.lg),
-                      // Filter bar: Project tabs + Search input
+                      // Frosted Acrylic Folder Stack gallery (Frosted Atelier skin)
+                      if (c.usesFolderStacks) ...[
+                        FrostedFolderStrip(
+                          projects: widget.projects,
+                          documents: widget.documents,
+                          selectedProjectId: _selectedProjectId,
+                          onSelectProject: (id) =>
+                              setState(() => _selectedProjectId = id),
+                          onCreateProject: widget.onCreateProject,
+                        ),
+                        const SizedBox(height: InkMindSpace.md),
+                      ],
+                      // Filter bar: Project tabs (Swiss/Paper) + Search input
                       Container(
                         padding: const EdgeInsets.all(InkMindSpace.xs),
                         decoration: BoxDecoration(
@@ -154,25 +181,28 @@ class _LibraryViewState extends State<LibraryView> {
                               BorderRadius.circular(InkMindRadius.lg),
                           border: Border.all(color: c.border),
                         ),
-                        child: isCompact
-                            ? Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  _buildSearchField(c),
-                                  const SizedBox(height: InkMindSpace.xs),
-                                  _buildProjectStrip(c),
-                                ],
-                              )
-                            : Row(
-                                children: [
-                                  Expanded(child: _buildProjectStrip(c)),
-                                  const SizedBox(width: InkMindSpace.sm),
-                                  SizedBox(
-                                    width: 240,
-                                    child: _buildSearchField(c),
+                        child: c.usesFolderStacks
+                            ? _buildSearchField(c)
+                            : isCompact
+                                ? Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      _buildSearchField(c),
+                                      const SizedBox(height: InkMindSpace.xs),
+                                      _buildProjectStrip(c),
+                                    ],
+                                  )
+                                : Row(
+                                    children: [
+                                      Expanded(child: _buildProjectStrip(c)),
+                                      const SizedBox(width: InkMindSpace.sm),
+                                      SizedBox(
+                                        width: 240,
+                                        child: _buildSearchField(c),
+                                      ),
+                                    ],
                                   ),
-                                ],
-                              ),
                       ),
                     ],
                   ),
@@ -698,7 +728,7 @@ class _EmptyLibraryState extends StatelessWidget {
               const _WorkflowRow(
                 index: '01',
                 title: '导入即入库，换路径不丢笔记',
-                desc: '按文件 SHA-256 托管副本，重新打开同一份教材自动恢复全部笔迹与上下文。',
+                desc: '按文件 SHA-256 托管副本，重开同一教材自动恢复全部笔迹与对话。',
               ),
               const SizedBox(height: InkMindSpace.sm),
               const _WorkflowRow(

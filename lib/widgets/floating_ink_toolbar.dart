@@ -55,28 +55,13 @@ class FloatingInkToolbar extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final c = InkMindColors.of(context);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
 
-    return Container(
+    return InkMindSurface(
       constraints: const BoxConstraints(maxWidth: 740),
       padding: const EdgeInsets.all(4), // 4px inset + 8px inner radius = 12px outer
-      decoration: BoxDecoration(
-        color: c.surface,
-        borderRadius: BorderRadius.circular(InkMindRadius.xl),
-        border: Border.all(color: c.border),
-        boxShadow: [
-          BoxShadow(
-            color: c.shadowColor,
-            blurRadius: isDark ? 18 : 14,
-            offset: const Offset(0, 4),
-          ),
-          BoxShadow(
-            color: c.shadowColor.withValues(alpha: isDark ? 0.25 : 0.05),
-            blurRadius: 3,
-            offset: const Offset(0, 1),
-          ),
-        ],
-      ),
+      borderRadius: InkMindRadius.xl,
+      frosted: true,
+      elevated: true,
       child: SingleChildScrollView(
         scrollDirection: Axis.horizontal,
         child: Row(

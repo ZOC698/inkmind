@@ -26,15 +26,17 @@ class InkMindApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return ValueListenableBuilder<ThemeMode>(
-      valueListenable: InkMindThemeController.instance.mode,
-      builder: (_, themeMode, _) {
+    final controller = InkMindThemeController.instance;
+    return AnimatedBuilder(
+      animation: controller.listenable,
+      builder: (_, _) {
+        final activeSkin = controller.skin.value;
         return MaterialApp(
           title: 'InkMind',
           debugShowCheckedModeBanner: false,
-          theme: InkMindTheme.light(),
-          darkTheme: InkMindTheme.dark(),
-          themeMode: themeMode,
+          theme: InkMindTheme.light(activeSkin),
+          darkTheme: InkMindTheme.dark(activeSkin),
+          themeMode: controller.mode.value,
           home: const WorkspaceScreen(),
         );
       },

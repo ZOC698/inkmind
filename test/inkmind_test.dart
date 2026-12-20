@@ -17,10 +17,13 @@ import 'package:inkmind/services/page_stroke_manager.dart';
 import 'package:inkmind/services/search_tokenizer.dart';
 import 'package:inkmind/services/secret_storage.dart';
 import 'package:inkmind/theme/inkmind_theme.dart';
+import 'package:inkmind/widgets/ai_reasoning_stage.dart';
 import 'package:inkmind/widgets/ai_sidebar.dart';
 import 'package:inkmind/widgets/floating_ink_toolbar.dart';
+import 'package:inkmind/widgets/frosted_folder_stack.dart';
 import 'package:inkmind/widgets/ink_overlay.dart';
 import 'package:inkmind/widgets/library_view.dart';
+import 'package:inkmind/widgets/skin_picker_sheet.dart';
 import 'package:path/path.dart' as p;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
@@ -1006,6 +1009,140 @@ void main() {
       expect(find.text('归档记忆'), findsOneWidget);
 
       await DatabaseService.instance.closeForTest();
+    });
+
+    testWidgets('Frosted Atelier skin renders FrostedFolderStrip and filters projects cleanly',
+        (tester) async {
+      final now = DateTime.now().millisecondsSinceEpoch;
+      final projects = [
+        ProjectSpace(id: 'p1', name: '考研数学', createdAt: now),
+        ProjectSpace(id: 'p2', name: '电路原理', createdAt: now),
+      ];
+      final docs = [
+        PdfDocumentRecord(
+          id: 'd1',
+          projectId: 'p1',
+          title: '线代讲义.pdf',
+          filePath: '/tmp/la.pdf',
+          lastPage: 4,
+          totalPages: 40,
+          indexedPages: 40,
+          updatedAt: now,
+        ),
+        PdfDocumentRecord(
+          id: 'd2',
+          projectId: 'p2',
+          title: '信号与系统.pdf',
+          filePath: '/tmp/sig.pdf',
+          lastPage: 2,
+          totalPages: 25,
+          indexedPages: 12,
+          updatedAt: now,
+        ),
+      ];
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: InkMindTheme.dark(InkMindSkin.atelier),
+          home: Scaffold(
+            body: LibraryView(
+              projects: projects,
+              documents: docs,
+              activeDocId: null,
+              memoryCount: 4,
+              isImporting: false,
+              onOpenDocument: (_) {},
+              onImportPdf: () {},
+              onCreateProject: () {},
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byType(FrostedFolderStrip), findsOneWidget);
+      expect(find.text('全部文档'), findsOneWidget);
+      expect(find.text('线代讲义.pdf'), findsOneWidget);
+      expect(find.text('信号与系统.pdf'), findsOneWidget);
+
+      // Click the frosted folder for '电路原理'
+      await tester.tap(find.text('电路原理').first);
+      await tester.pumpAndSettle();
+      expect(find.text('信号与系统.pdf'), findsOneWidget);
+      expect(find.text('线代讲义.pdf'), findsNothing);
+    });
+
+    testWidgets('SkinPickerDialog persists skin switches and AiSidebar collapsed rail expands on tap',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await InkMindThemeController.instance.setSkin(InkMindSkin.swiss);
+      bool collapsed = true;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: InkMindTheme.light(InkMindSkin.paper),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        ElevatedButton(
+                          onPressed: () => showSkinPickerDialog(ctx),
+                          child: const Text('打开皮肤'),
+                        ),
+                        const SizedBox(height: 12),
+                        const SizedBox(
+                          width: 300,
+                          child: AiReasoningStageIndicator(
+                            stage: AiPipelineStage.linkingPages,
+                            crossPageHits: 3,
+                            memoryHits: 2,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  SizedBox(
+                    width: 48,
+                    child: AiSidebar(
+                      currentDoc: null,
+                      currentProject: null,
+                      currentPage: 1,
+                      totalPages: 0,
+                      indexedPages: 0,
+                      collapsed: collapsed,
+                      onToggleCollapse: () => collapsed = false,
+                      onExtractCurrentPageText: () async => '',
+                      onCapturePageSnapshot: () async => null,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      expect(find.text('已联动 3 页上下文…'), findsOneWidget);
+
+      // Tap a mode icon on the 48px rail -> triggers expand callback
+      await tester.tap(find.byIcon(Icons.summarize_outlined));
+      await tester.pump();
+      expect(collapsed, false);
+
+      // Open Skin Picker Dialog and switch to Frosted Atelier
+      await tester.tap(find.text('打开皮肤'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('磨砂工作室'), findsOneWidget);
+      expect(find.text('暖纸墨韵'), findsOneWidget);
+
+      await tester.tap(find.text('磨砂工作室'));
+      await tester.pump();
+      expect(InkMindThemeController.instance.skin.value, InkMindSkin.atelier);
     });
   });
 }

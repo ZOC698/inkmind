@@ -9,6 +9,7 @@ import '../services/database_service.dart';
 import '../services/gemini_service.dart';
 import '../services/memory_service.dart';
 import '../theme/inkmind_theme.dart';
+import 'ai_reasoning_stage.dart';
 
 class AiSidebar extends StatefulWidget {
   final PdfDocumentRecord? currentDoc;
@@ -19,6 +20,8 @@ class AiSidebar extends StatefulWidget {
   final Future<String> Function() onExtractCurrentPageText;
   final Future<Uint8List?> Function() onCapturePageSnapshot;
   final VoidCallback? onMemoryUpdated;
+  final bool collapsed;
+  final VoidCallback? onToggleCollapse;
 
   const AiSidebar({
     super.key,
@@ -30,7 +33,19 @@ class AiSidebar extends StatefulWidget {
     required this.onExtractCurrentPageText,
     required this.onCapturePageSnapshot,
     this.onMemoryUpdated,
+    this.collapsed = false,
+    this.onToggleCollapse,
   });
+
+  static IconData iconForMode(AiMode mode) {
+    return switch (mode) {
+      AiMode.study => Icons.school_outlined,
+      AiMode.summary => Icons.summarize_outlined,
+      AiMode.quiz => Icons.quiz_outlined,
+      AiMode.edit => Icons.edit_note_rounded,
+      AiMode.organize => Icons.bookmarks_outlined,
+    };
+  }
 
   @override
   State<AiSidebar> createState() => _AiSidebarState();
@@ -52,6 +67,7 @@ class _AiSidebarState extends State<AiSidebar> {
 
   bool _isStreaming = false;
   bool _composerFocused = false;
+  AiPipelineStage _pipelineStage = AiPipelineStage.idle;
   String _streamingBuffer = '';
   String? _errorMessage;
   int _lastMemoryHits = 0;
@@ -201,6 +217,9 @@ class _AiSidebarState extends State<AiSidebar> {
     setState(() {
       _messages = [..._messages, userMsg];
       _isStreaming = true;
+      _pipelineStage = _watchScreen
+          ? AiPipelineStage.watchingScreen
+          : AiPipelineStage.linkingPages;
       _streamingBuffer = '';
       _errorMessage = null;
       _lastMemoryHits = 0;
@@ -221,12 +240,22 @@ class _AiSidebarState extends State<AiSidebar> {
       }
 
       if (_crossPageLink && widget.currentDoc != null) {
+        if (mounted) {
+          setState(() => _pipelineStage = AiPipelineStage.linkingPages);
+        }
         crossPages = await MemoryService.instance.retrieveCrossPageContext(
           docId: docId,
           currentPage: currentPage,
           query: question,
           currentPageText: pageText,
         );
+      }
+
+      if (mounted) {
+        setState(() {
+          _lastCrossPageHits = crossPages.totalLinkedPages;
+          _pipelineStage = AiPipelineStage.recallingMemory;
+        });
       }
 
       dualMemories = await MemoryService.instance.retrieveDualMemories(
@@ -239,7 +268,7 @@ class _AiSidebarState extends State<AiSidebar> {
       if (mounted) {
         setState(() {
           _lastMemoryHits = dualMemories.totalHits;
-          _lastCrossPageHits = crossPages.totalLinkedPages;
+          _pipelineStage = AiPipelineStage.drafting;
         });
       }
 
@@ -269,6 +298,7 @@ class _AiSidebarState extends State<AiSidebar> {
         if (mounted) {
           setState(() {
             _isStreaming = false;
+            _pipelineStage = AiPipelineStage.idle;
             _streamingBuffer = '';
             _errorMessage = '未收到模型回复，请检查网络、模型 ID 或 API Key。';
           });
@@ -314,6 +344,7 @@ class _AiSidebarState extends State<AiSidebar> {
           _messages = [..._messages, modelMsg];
           _streamingBuffer = '';
           _isStreaming = false;
+          _pipelineStage = AiPipelineStage.idle;
         });
         _scrollToBottom();
       }
@@ -329,6 +360,7 @@ class _AiSidebarState extends State<AiSidebar> {
       if (mounted) {
         setState(() {
           _isStreaming = false;
+          _pipelineStage = AiPipelineStage.idle;
           _streamingBuffer = '';
           _errorMessage = 'AI 对话出错：$e';
         });
@@ -367,6 +399,7 @@ class _AiSidebarState extends State<AiSidebar> {
             _messages = [..._messages, partialMsg];
             _streamingBuffer = '';
             _isStreaming = false;
+            _pipelineStage = AiPipelineStage.idle;
           });
           _scrollToBottom();
         }
@@ -374,6 +407,7 @@ class _AiSidebarState extends State<AiSidebar> {
         setState(() {
           _streamingBuffer = '';
           _isStreaming = false;
+          _pipelineStage = AiPipelineStage.idle;
         });
       }
       return;
@@ -383,6 +417,7 @@ class _AiSidebarState extends State<AiSidebar> {
       setState(() {
         _streamingBuffer = '';
         _isStreaming = false;
+        _pipelineStage = AiPipelineStage.idle;
         _errorMessage = error.message;
       });
     }
@@ -398,8 +433,92 @@ class _AiSidebarState extends State<AiSidebar> {
     super.dispose();
   }
 
+  /// Collapsed 48px morphing icon rail (click any mode icon to expand directly).
+  Widget _buildCollapsedRail(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return Container(
+      decoration: BoxDecoration(
+        color: c.usesFrostedGlass ? c.glassTint : c.surface,
+        border: Border(left: BorderSide(color: c.border)),
+      ),
+      padding: const EdgeInsets.symmetric(vertical: 10),
+      child: Column(
+        children: [
+          Tooltip(
+            message: '展开 AI 伴读栏',
+            child: InkWell(
+              borderRadius: BorderRadius.circular(InkMindRadius.md),
+              onTap: widget.onToggleCollapse,
+              child: Container(
+                width: 34,
+                height: 34,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: c.surfaceSubtle,
+                  borderRadius: BorderRadius.circular(InkMindRadius.md),
+                  border: Border.all(color: c.border),
+                ),
+                child: Icon(
+                  Icons.chevron_left_rounded,
+                  size: 18,
+                  color: c.textPrimary,
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: _isStreaming ? c.accent : c.success,
+            ),
+          ),
+          const SizedBox(height: 12),
+          Divider(height: 1, indent: 10, endIndent: 10, color: c.border),
+          const SizedBox(height: 10),
+          for (final mode in AiMode.values) ...[
+            _RailModeIconButton(
+              icon: AiSidebar.iconForMode(mode),
+              tooltip: '${mode.label}模式：${mode.shortDesc}',
+              selected: _activeMode == mode,
+              onTap: () {
+                setState(() => _activeMode = mode);
+                widget.onToggleCollapse?.call();
+              },
+            ),
+            const SizedBox(height: 6),
+          ],
+          const Spacer(),
+          Tooltip(
+            message: _watchScreen ? '实时看屏已开启' : '实时看屏已关闭',
+            child: Container(
+              width: 30,
+              height: 30,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: _watchScreen ? c.accentSubtle : Colors.transparent,
+                borderRadius: BorderRadius.circular(InkMindRadius.sm),
+              ),
+              child: Icon(
+                Icons.visibility_outlined,
+                size: 15,
+                color: _watchScreen ? c.accentText : c.textMuted,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (widget.collapsed) {
+      return _buildCollapsedRail(context);
+    }
+
     final c = InkMindColors.of(context);
     final hasDoc = widget.currentDoc != null;
     final pageMeta = hasDoc
@@ -409,12 +528,12 @@ class _AiSidebarState extends State<AiSidebar> {
         : '书库待命';
 
     return Container(
-      color: c.surface,
+      color: c.usesFrostedGlass ? c.glassTint : c.surface,
       child: Column(
         children: [
           // Header strip
           Padding(
-            padding: const EdgeInsets.fromLTRB(14, 12, 14, 8),
+            padding: const EdgeInsets.fromLTRB(14, 10, 10, 8),
             child: Row(
               children: [
                 Container(
@@ -461,11 +580,29 @@ class _AiSidebarState extends State<AiSidebar> {
                     ),
                   ),
                 ),
+                if (widget.onToggleCollapse != null) ...[
+                  const SizedBox(width: 4),
+                  Tooltip(
+                    message: '收起为极简图标轨',
+                    child: InkWell(
+                      borderRadius: BorderRadius.circular(InkMindRadius.sm),
+                      onTap: widget.onToggleCollapse,
+                      child: Padding(
+                        padding: const EdgeInsets.all(5),
+                        child: Icon(
+                          Icons.chevron_right_rounded,
+                          size: 17,
+                          color: c.textSecondary,
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
               ],
             ),
           ),
 
-          // Full-width 5-mode Swiss segmented control (zero clipping at 320px+)
+          // Full-width 5-mode segmented control (uses skin-aware elevated thumb)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: _ModeSegmentedBar(
@@ -475,7 +612,7 @@ class _AiSidebarState extends State<AiSidebar> {
           ),
           const SizedBox(height: 8),
 
-          // Ambient Context Controls (clean minimal toggles, no jumping checkmarks)
+          // Ambient Context Controls
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             child: Row(
@@ -527,6 +664,18 @@ class _AiSidebarState extends State<AiSidebar> {
                     itemCount: _messages.length + (_isStreaming ? 1 : 0),
                     itemBuilder: (context, index) {
                       if (_isStreaming && index == _messages.length) {
+                        if (_streamingBuffer.isEmpty) {
+                          return Padding(
+                            padding: const EdgeInsets.only(bottom: 14),
+                            child: AiReasoningStageIndicator(
+                              stage: _pipelineStage == AiPipelineStage.idle
+                                  ? AiPipelineStage.drafting
+                                  : _pipelineStage,
+                              crossPageHits: _lastCrossPageHits,
+                              memoryHits: _lastMemoryHits,
+                            ),
+                          );
+                        }
                         return _ModelReplyBlock(
                           text: _streamingBuffer,
                           isStreaming: true,
@@ -550,7 +699,7 @@ class _AiSidebarState extends State<AiSidebar> {
                   ),
           ),
 
-          // Inline error banner (never written to memory)
+          // Inline error banner
           if (_errorMessage != null)
             Container(
               width: double.infinity,
@@ -599,7 +748,7 @@ class _AiSidebarState extends State<AiSidebar> {
               ),
             ),
 
-          // Refined Swiss Composer (outer 12px, padding 4px, inner button 8px)
+          // Refined Composer (concentric outer 12px = inner 8px + 4px pad)
           Padding(
             padding: const EdgeInsets.fromLTRB(12, 4, 12, 12),
             child: AnimatedContainer(
@@ -686,6 +835,62 @@ class _AiSidebarState extends State<AiSidebar> {
   }
 }
 
+class _RailModeIconButton extends StatefulWidget {
+  final IconData icon;
+  final String tooltip;
+  final bool selected;
+  final VoidCallback onTap;
+
+  const _RailModeIconButton({
+    required this.icon,
+    required this.tooltip,
+    required this.selected,
+    required this.onTap,
+  });
+
+  @override
+  State<_RailModeIconButton> createState() => _RailModeIconButtonState();
+}
+
+class _RailModeIconButtonState extends State<_RailModeIconButton> {
+  bool _hovered = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final c = InkMindColors.of(context);
+    return Tooltip(
+      message: widget.tooltip,
+      child: MouseRegion(
+        cursor: SystemMouseCursors.click,
+        onEnter: (_) => setState(() => _hovered = true),
+        onExit: (_) => setState(() => _hovered = false),
+        child: GestureDetector(
+          onTap: widget.onTap,
+          child: AnimatedContainer(
+            duration: InkMindMotion.resolve(context, InkMindMotion.fast),
+            width: 34,
+            height: 34,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: widget.selected
+                  ? c.surfaceSelected
+                  : _hovered
+                      ? c.surfaceSubtle
+                      : Colors.transparent,
+              borderRadius: BorderRadius.circular(InkMindRadius.md),
+            ),
+            child: Icon(
+              widget.icon,
+              size: 17,
+              color: widget.selected ? c.onSurfaceSelected : c.textSecondary,
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
 class _ModeSegmentedBar extends StatelessWidget {
   final AiMode activeMode;
   final ValueChanged<AiMode> onChanged;
@@ -699,7 +904,7 @@ class _ModeSegmentedBar extends StatelessWidget {
   Widget build(BuildContext context) {
     final c = InkMindColors.of(context);
     return Container(
-      padding: const EdgeInsets.all(3), // outer 9px = inner 6px + 3px pad
+      padding: const EdgeInsets.all(3),
       decoration: BoxDecoration(
         color: c.surfaceSubtle,
         borderRadius: BorderRadius.circular(9),
@@ -723,7 +928,7 @@ class _ModeSegmentedBar extends StatelessWidget {
                       alignment: Alignment.center,
                       decoration: BoxDecoration(
                         color: activeMode == mode
-                            ? c.surface
+                            ? c.segmentedThumb
                             : Colors.transparent,
                         borderRadius: BorderRadius.circular(InkMindRadius.sm),
                         boxShadow: activeMode == mode
@@ -1040,7 +1245,7 @@ class _ModelReplyBlock extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          if (badges.isNotEmpty || isStreaming)
+          if (badges.isNotEmpty)
             Padding(
               padding: const EdgeInsets.only(bottom: 6),
               child: Wrap(
@@ -1067,28 +1272,6 @@ class _ModelReplyBlock extends StatelessWidget {
                           fontFeatures: InkMindTheme.tabularFigures,
                         ),
                       ),
-                    ),
-                  if (isStreaming && text.isEmpty)
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        SizedBox(
-                          width: 11,
-                          height: 11,
-                          child: CircularProgressIndicator(
-                            strokeWidth: 1.8,
-                            color: c.accent,
-                          ),
-                        ),
-                        const SizedBox(width: 6),
-                        Text(
-                          '正在看屏并检索跨页上下文…',
-                          style: TextStyle(
-                            fontSize: 12,
-                            color: c.textSecondary,
-                          ),
-                        ),
-                      ],
                     ),
                 ],
               ),
