@@ -223,10 +223,22 @@ class _BrushLibraryDialogState extends State<_BrushLibraryDialog> {
     required bool isDark,
     required BrushPreset preset,
   }) {
-    if (preset.renderMode == BrushRenderMode.neonGlow) {
-      return color.computeLuminance() < 0.08 ? const Color(0xFF38BDF8) : color;
-    }
     final lum = color.computeLuminance();
+    if (preset.renderMode == BrushRenderMode.neonGlow) {
+      return lum < 0.08 ? const Color(0xFF38BDF8) : color;
+    }
+    // Multiply-blend brushes (highlighter, chisel marker, watercolor) preview
+    // on a dedicated light paper strip so translucent pigment layering is vivid
+    // in both Light and Dark themes.
+    if (preset.multiplyBlend) {
+      if (preset.isHighlighter) {
+        return (lum < 0.08 || lum > 0.90) ? const Color(0xFFEAB308) : color;
+      }
+      if (preset.renderMode == BrushRenderMode.watercolorWash) {
+        return (lum < 0.06 || lum > 0.85) ? const Color(0xFF2563EB) : color;
+      }
+      return lum > 0.85 ? const Color(0xFF18181B) : color;
+    }
     if (isDark && lum < 0.06) return const Color(0xFFE4E4E7);
     if (!isDark && lum > 0.92) return const Color(0xFF18181B);
     return color;
@@ -307,7 +319,9 @@ class _BrushLibraryDialogState extends State<_BrushLibraryDialog> {
     final preset = _settings.preset;
     final previewBg = preset.renderMode == BrushRenderMode.neonGlow
         ? const Color(0xFF0E1018)
-        : c.surfaceSubtle;
+        : preset.multiplyBlend
+            ? const Color(0xFFF6F5F1)
+            : c.surfaceSubtle;
 
     final widthNorm = ((_settings.widthRatio - preset.minWidthRatio) /
             (preset.maxWidthRatio - preset.minWidthRatio))
@@ -544,7 +558,11 @@ class _BrushPreviewCardState extends State<_BrushPreviewCard> {
   Widget build(BuildContext context) {
     final c = InkMindColors.of(context);
     final isNeon = widget.preset.renderMode == BrushRenderMode.neonGlow;
-    final strokeCanvasBg = isNeon ? const Color(0xFF0E1018) : c.surfaceSubtle;
+    final strokeCanvasBg = isNeon
+        ? const Color(0xFF0E1018)
+        : widget.preset.multiplyBlend
+            ? const Color(0xFFF6F5F1)
+            : c.surfaceSubtle;
 
     return MouseRegion(
       cursor: SystemMouseCursors.click,

@@ -65,14 +65,33 @@ class FloatingInkToolbar extends StatelessWidget {
     if (preset == null) return widthPresets;
     final min = preset.minWidthRatio;
     final max = preset.maxWidthRatio;
-    final small = min + (max - min) * 0.14;
-    final medium = preset.defaultWidthRatio;
-    final large = min + (max - min) * 0.68;
+    final medium = preset.defaultWidthRatio.clamp(min, max);
+    final small = min + (medium - min) * 0.42;
+    final large = medium + (max - medium) * 0.56;
     return [
       ('细', small, 4.5),
       ('中', medium, 7.5),
       ('粗', large, 11.0),
     ];
+  }
+
+  int? _selectedWidthIndex(
+    List<(String, double, double)> widths,
+    BrushPreset activePreset,
+  ) {
+    final span = (activePreset.maxWidthRatio - activePreset.minWidthRatio)
+        .clamp(0.001, 1.0);
+    final tolerance = span * 0.055;
+    int? bestIdx;
+    double bestDiff = double.infinity;
+    for (int i = 0; i < widths.length; i++) {
+      final diff = (strokeWidthRatio - widths[i].$2).abs();
+      if (diff <= tolerance && diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
   }
 
   @override
@@ -186,14 +205,12 @@ class FloatingInkToolbar extends StatelessWidget {
             _DockDivider(color: c.border),
 
             // Group 2: Visual Stroke Width Dots
-            for (final preset in widths) ...[
+            for (int i = 0; i < widths.length; i++) ...[
               _WidthDotButton(
-                tooltip: preset.$1,
-                dotSize: preset.$3,
-                selected: (strokeWidthRatio - preset.$2).abs() <
-                    (activePreset.maxWidthRatio - activePreset.minWidthRatio) *
-                        0.08,
-                onTap: () => onWidthChanged(preset.$2),
+                tooltip: widths[i].$1,
+                dotSize: widths[i].$3,
+                selected: _selectedWidthIndex(widths, activePreset) == i,
+                onTap: () => onWidthChanged(widths[i].$2),
               ),
               const SizedBox(width: 2),
             ],
