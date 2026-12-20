@@ -1,15 +1,20 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:io' show Platform;
-import 'dart:ui';
+import 'dart:math' as math;
+import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
-import 'package:perfect_freehand/perfect_freehand.dart';
 import 'package:uuid/uuid.dart';
+import '../brushes/brush_engine.dart';
+import '../brushes/brush_preset.dart';
+import '../brushes/brush_tip_cache.dart';
 import '../models/stroke.dart';
 
 /// Custom gesture recognizer that ONLY claims stylus pointers when
 /// [stylusOnlyMode] is enabled, allowing finger touches (scroll / pinch-zoom)
-/// to pass straight through to PdfViewer — matching Goodnotes on iPad.
+/// to pass straight through to PdfViewer — matching Goodnotes & Procreate on iPad.
 class _StylusAwareDragRecognizer extends OneSequenceGestureRecognizer {
   bool stylusOnlyMode;
   ValueChanged<PointerDownEvent> onDown;
@@ -73,16 +78,63 @@ class _StylusAwareDragRecognizer extends OneSequenceGestureRecognizer {
   void didStopTrackingLastPointer(int pointer) {}
 }
 
-/// High-performance dual-layer handwriting overlay tuned for iPad + Apple Pencil:
-/// - Proper Apple Pencil pressure normalization using [pressureMin, pressureMax]
-/// - True finger-pan / pinch-zoom coexistence when [stylusOnlyMode] is on
-/// - Live page-size coordinate normalization across pinch-zoom resizes
-/// - Static RepaintBoundary + lightweight active-stroke painter for 120Hz ProMotion
+/// Bounded LRU cache of recorded `ui.Picture` GPU command buffers per completed
+/// stroke so heavy textured brushes (6B pencil, charcoal, oil bristle,
+/// watercolor) replay in microseconds with zero native leak.
+class _StrokePictureCache {
+  static const int _maxEntries = 320;
+  final LinkedHashMap<String, ui.Picture> _entries = LinkedHashMap();
+
+  ui.Picture obtain({
+    required InkStroke stroke,
+    required Size size,
+    required bool tipsReady,
+  }) {
+    // Bucket size to nearest 16px so tiny float noise doesn't thrash cache
+    final bw = (size.width / 16).round();
+    final bh = (size.height / 16).round();
+    final key = '${stroke.id}_${bw}x${bh}_${tipsReady ? 1 : 0}';
+
+    final existing = _entries.remove(key);
+    if (existing != null) {
+      _entries[key] = existing;
+      return existing;
+    }
+
+    final recorder = ui.PictureRecorder();
+    final canvas = Canvas(recorder);
+    BrushEngine.renderStroke(canvas, size, stroke, isComplete: true);
+    final picture = recorder.endRecording();
+
+    _entries[key] = picture;
+    while (_entries.length > _maxEntries) {
+      final oldestKey = _entries.keys.first;
+      _entries.remove(oldestKey)?.dispose();
+    }
+    return picture;
+  }
+
+  void clear() {
+    for (final pic in _entries.values) {
+      pic.dispose();
+    }
+    _entries.clear();
+  }
+}
+
+/// High-performance dual-layer handwriting & Procreate-grade brush overlay:
+/// - Full 12-brush dual engine (vector calligraphy + procedural stamp/grain/wet media)
+/// - Per-stroke `ui.Picture` GPU cache + static RepaintBoundary for 120Hz ProMotion
+/// - Proper Apple Pencil pressure normalization across hardware ranges
+/// - Live RenderBox page-size normalization across pinch-zoom resizes
+/// - Segment-distance smart eraser (whole stroke / partial split / highlighter-only)
 class InkOverlay extends StatefulWidget {
   final List<InkStroke> strokes;
   final InkTool activeTool;
   final Color activeColor;
   final double strokeWidthRatio;
+  final ActiveBrushSettings? brushSettings;
+  final EraserMode eraserMode;
   final bool stylusOnlyMode;
   final ValueChanged<List<InkStroke>> onStrokesChanged;
 
@@ -92,6 +144,8 @@ class InkOverlay extends StatefulWidget {
     required this.activeTool,
     required this.activeColor,
     required this.strokeWidthRatio,
+    this.brushSettings,
+    this.eraserMode = EraserMode.wholeStroke,
     this.stylusOnlyMode = false,
     required this.onStrokesChanged,
   });
@@ -105,19 +159,37 @@ class InkOverlay extends StatefulWidget {
 class _InkOverlayState extends State<InkOverlay> {
   static const _uuid = Uuid();
 
-  // Mutable active stroke buffer avoids O(n^2) list reallocations during drag.
+  final _StrokePictureCache _pictureCache = _StrokePictureCache();
   InkStroke? _activeStroke;
   List<NormalizedPoint>? _activePoints;
   int _activeStrokeVersion = 0;
-
+  int _tipCacheVersion = 0;
   Size _latestPageSize = Size.zero;
 
   bool get _isDrawingTool =>
       widget.activeTool == InkTool.pen ||
       widget.activeTool == InkTool.highlighter;
 
-  /// Resolves the live rendered size of this overlay at the moment a pointer
-  /// event arrives, preventing stale coordinates after pinch-zoom resizes.
+  @override
+  void initState() {
+    super.initState();
+    BrushTipCache.instance.addListener(_onTipsReady);
+    unawaited(BrushTipCache.instance.ensureLoaded());
+  }
+
+  void _onTipsReady() {
+    if (!mounted) return;
+    _pictureCache.clear();
+    setState(() => _tipCacheVersion++);
+  }
+
+  @override
+  void dispose() {
+    BrushTipCache.instance.removeListener(_onTipsReady);
+    _pictureCache.clear();
+    super.dispose();
+  }
+
   Size _currentPageSize() {
     final renderObj = context.findRenderObject();
     if (renderObj is RenderBox && renderObj.hasSize) {
@@ -129,8 +201,6 @@ class _InkOverlayState extends State<InkOverlay> {
     return _latestPageSize;
   }
 
-  /// Normalizes Apple Pencil / stylus pressure properly across hardware ranges
-  /// (Apple Pencil reports pressure up to ~4.17 instead of 1.0).
   double _normalizePressure(PointerEvent event) {
     final isStylus = event.kind == PointerDeviceKind.stylus ||
         event.kind == PointerDeviceKind.invertedStylus;
@@ -158,23 +228,111 @@ class _InkOverlayState extends State<InkOverlay> {
     );
   }
 
+  /// Shortest squared distance from point [p] to line segment [a]-[b].
+  static double _distToSegmentSq(
+    double px,
+    double py,
+    double ax,
+    double ay,
+    double bx,
+    double by,
+  ) {
+    final abx = bx - ax;
+    final aby = by - ay;
+    final lenSq = abx * abx + aby * aby;
+    if (lenSq <= 1e-12) {
+      final dx = px - ax;
+      final dy = py - ay;
+      return dx * dx + dy * dy;
+    }
+    final t = (((px - ax) * abx + (py - ay) * aby) / lenSq).clamp(0.0, 1.0);
+    final cx = ax + abx * t;
+    final cy = ay + aby * t;
+    final dx = px - cx;
+    final dy = py - cy;
+    return dx * dx + dy * dy;
+  }
+
+  bool _strokeHitByPoint(InkStroke stroke, NormalizedPoint norm, double rSq) {
+    final pts = stroke.points;
+    if (pts.isEmpty) return false;
+    if (pts.length == 1) {
+      final dx = pts.first.x - norm.x;
+      final dy = pts.first.y - norm.y;
+      return dx * dx + dy * dy <= rSq;
+    }
+    for (int i = 0; i < pts.length - 1; i++) {
+      if (_distToSegmentSq(
+            norm.x,
+            norm.y,
+            pts[i].x,
+            pts[i].y,
+            pts[i + 1].x,
+            pts[i + 1].y,
+          ) <=
+          rSq) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   void _eraseAt(Offset localPos, Size size, PointerEvent event) {
     final norm = _toNormalized(localPos, size, event);
     const hitRadius = 0.022;
     const hitRadiusSq = hitRadius * hitRadius;
-    final remaining = widget.strokes.where((stroke) {
-      for (final pt in stroke.points) {
-        final dx = pt.x - norm.x;
-        final dy = pt.y - norm.y;
-        if (dx * dx + dy * dy <= hitRadiusSq) {
-          return false;
+    bool changed = false;
+    final nextStrokes = <InkStroke>[];
+
+    for (final stroke in widget.strokes) {
+      final isHighlighter =
+          stroke.tool == InkTool.highlighter || stroke.brushId == 'highlighter';
+      if (widget.eraserMode == EraserMode.highlighterOnly && !isHighlighter) {
+        nextStrokes.add(stroke);
+        continue;
+      }
+
+      if (!_strokeHitByPoint(stroke, norm, hitRadiusSq)) {
+        nextStrokes.add(stroke);
+        continue;
+      }
+
+      changed = true;
+      if (widget.eraserMode == EraserMode.partial && stroke.points.length >= 3) {
+        // Split stroke around erased points, keeping surviving sub-segments.
+        var currentRun = <NormalizedPoint>[];
+        for (final pt in stroke.points) {
+          final dx = pt.x - norm.x;
+          final dy = pt.y - norm.y;
+          final inside = dx * dx + dy * dy <= hitRadiusSq * 1.15;
+          if (inside) {
+            if (currentRun.length >= 2) {
+              nextStrokes.add(
+                stroke.copyWith(
+                  id: _uuid.v4(),
+                  points: List<NormalizedPoint>.unmodifiable(currentRun),
+                ),
+              );
+            }
+            currentRun = [];
+          } else {
+            currentRun.add(pt);
+          }
+        }
+        if (currentRun.length >= 2) {
+          nextStrokes.add(
+            stroke.copyWith(
+              id: _uuid.v4(),
+              points: List<NormalizedPoint>.unmodifiable(currentRun),
+            ),
+          );
         }
       }
-      return true;
-    }).toList();
+      // Whole-stroke & highlighter-only modes drop the hit stroke completely.
+    }
 
-    if (remaining.length != widget.strokes.length) {
-      widget.onStrokesChanged(remaining);
+    if (changed) {
+      widget.onStrokesChanged(nextStrokes);
     }
   }
 
@@ -184,7 +342,11 @@ class _InkOverlayState extends State<InkOverlay> {
       children: [
         RepaintBoundary(
           child: CustomPaint(
-            painter: _StaticInkPainter(strokes: widget.strokes),
+            painter: _StaticInkPainter(
+              strokes: widget.strokes,
+              pictureCache: _pictureCache,
+              tipCacheVersion: _tipCacheVersion,
+            ),
             isComplex: true,
             willChange: false,
             size: Size.infinite,
@@ -251,18 +413,58 @@ class _InkOverlayState extends State<InkOverlay> {
     if (_isDrawingTool) {
       final isStylus = event.kind == PointerDeviceKind.stylus;
       final firstPt = _toNormalized(event.localPosition, pageSize, event);
-      final ratio = widget.activeTool == InkTool.highlighter
-          ? widget.strokeWidthRatio * 3.4
-          : widget.strokeWidthRatio;
+      final settings = widget.brushSettings;
+
+      final String brushId;
+      final double widthRatio;
+      final double opacity;
+      double? thinningOverride;
+      double? streamlineOverride;
+      double? grainOverride;
+
+      if (widget.activeTool == InkTool.highlighter) {
+        final hlPreset = BrushCatalog.byId('highlighter');
+        brushId = hlPreset.id;
+        widthRatio = settings != null && settings.brushId == hlPreset.id
+            ? settings.widthRatio
+            : math.max(widget.strokeWidthRatio * 3.4, hlPreset.minWidthRatio);
+        opacity = settings != null && settings.brushId == hlPreset.id
+            ? settings.opacity
+            : hlPreset.defaultOpacity;
+      } else if (settings != null) {
+        final preset = settings.preset;
+        brushId = settings.brushId;
+        widthRatio = settings.widthRatio;
+        opacity = settings.opacity;
+        if ((settings.thinning - preset.thinning).abs() > 0.01) {
+          thinningOverride = settings.thinning;
+        }
+        if ((settings.streamline - preset.streamline).abs() > 0.01) {
+          streamlineOverride = settings.streamline;
+        }
+        if ((settings.grain - preset.grainIntensity).abs() > 0.01) {
+          grainOverride = settings.grain;
+        }
+      } else {
+        brushId = 'technical_pen';
+        widthRatio = widget.strokeWidthRatio;
+        opacity = 1.0;
+      }
+
       final pts = <NormalizedPoint>[firstPt];
       setState(() {
         _activePoints = pts;
         _activeStrokeVersion++;
         _activeStroke = InkStroke(
           id: _uuid.v4(),
-          tool: widget.activeTool,
+          tool: brushId == 'highlighter' ? InkTool.highlighter : InkTool.pen,
+          brushId: brushId,
           colorValue: widget.activeColor.toARGB32(),
-          widthRatio: ratio,
+          widthRatio: widthRatio,
+          opacity: opacity,
+          thinningOverride: thinningOverride,
+          streamlineOverride: streamlineOverride,
+          grainOverride: grainOverride,
           isStylus: isStylus,
           points: pts,
         );
@@ -283,7 +485,6 @@ class _InkOverlayState extends State<InkOverlay> {
     }
 
     final nextPt = _toNormalized(event.localPosition, pageSize, event);
-    // Filter micro-jitter points closer than 0.0008 in normalized space
     final lastPt = activePoints.last;
     final dx = nextPt.x - lastPt.x;
     final dy = nextPt.y - lastPt.y;
@@ -320,84 +521,48 @@ class _InkOverlayState extends State<InkOverlay> {
   }
 }
 
-void _renderStroke(
-  Canvas canvas,
-  Size size,
-  InkStroke stroke, {
-  required bool isComplete,
-}) {
-  if (stroke.points.isEmpty) return;
-
-  final isHighlighter = stroke.tool == InkTool.highlighter;
-  final pixelSize = (stroke.widthRatio * size.width).clamp(1.5, 48.0);
-
-  final inputPoints = stroke.points
-      .map(
-        (p) => PointVector(
-          p.x * size.width,
-          p.y * size.height,
-          p.pressure,
-        ),
-      )
-      .toList();
-
-  final outline = getStroke(
-    inputPoints,
-    options: StrokeOptions(
-      size: pixelSize,
-      thinning: isHighlighter ? 0.0 : 0.6,
-      smoothing: 0.6,
-      streamline: 0.45,
-      simulatePressure: !stroke.isStylus && !isHighlighter,
-      isComplete: isComplete,
-    ),
-  );
-
-  if (outline.isEmpty) return;
-
-  final paint = Paint()
-    ..style = PaintingStyle.fill
-    ..isAntiAlias = true
-    ..color = isHighlighter
-        ? stroke.color.withValues(alpha: 0.35)
-        : stroke.color
-    ..blendMode = isHighlighter ? BlendMode.multiply : BlendMode.srcOver;
-
-  if (outline.length == 1) {
-    canvas.drawCircle(outline.first, pixelSize / 2, paint);
-    return;
-  }
-
-  final path = Path()..moveTo(outline.first.dx, outline.first.dy);
-  for (int i = 1; i < outline.length - 1; i++) {
-    final p0 = outline[i];
-    final p1 = outline[i + 1];
-    path.quadraticBezierTo(
-      p0.dx,
-      p0.dy,
-      (p0.dx + p1.dx) / 2,
-      (p0.dy + p1.dy) / 2,
-    );
-  }
-  path.close();
-  canvas.drawPath(path, paint);
-}
-
 class _StaticInkPainter extends CustomPainter {
   final List<InkStroke> strokes;
+  final _StrokePictureCache pictureCache;
+  final int tipCacheVersion;
 
-  _StaticInkPainter({required this.strokes});
+  _StaticInkPainter({
+    required this.strokes,
+    required this.pictureCache,
+    required this.tipCacheVersion,
+  });
+
+  static bool _isUnderlayBrush(InkStroke stroke) {
+    final preset = BrushCatalog.byId(stroke.brushId);
+    return preset.multiplyBlend ||
+        preset.renderMode == BrushRenderMode.watercolorWash;
+  }
 
   @override
   void paint(Canvas canvas, Size size) {
+    final tipsReady = BrushTipCache.instance.isReady;
+    // Draw translucent highlighters & watercolor washes beneath opaque ink
+    // so notes remain razor-sharp over highlights.
     for (final stroke in strokes) {
-      _renderStroke(canvas, size, stroke, isComplete: true);
+      if (_isUnderlayBrush(stroke)) {
+        canvas.drawPicture(
+          pictureCache.obtain(stroke: stroke, size: size, tipsReady: tipsReady),
+        );
+      }
+    }
+    for (final stroke in strokes) {
+      if (!_isUnderlayBrush(stroke)) {
+        canvas.drawPicture(
+          pictureCache.obtain(stroke: stroke, size: size, tipsReady: tipsReady),
+        );
+      }
     }
   }
 
   @override
   bool shouldRepaint(covariant _StaticInkPainter oldDelegate) {
-    return oldDelegate.strokes != strokes;
+    return oldDelegate.strokes != strokes ||
+        oldDelegate.tipCacheVersion != tipCacheVersion;
   }
 }
 
@@ -412,7 +577,7 @@ class _ActiveInkPainter extends CustomPainter {
 
   @override
   void paint(Canvas canvas, Size size) {
-    _renderStroke(canvas, size, activeStroke, isComplete: false);
+    BrushEngine.renderStroke(canvas, size, activeStroke, isComplete: false);
   }
 
   @override

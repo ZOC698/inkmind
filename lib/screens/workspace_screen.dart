@@ -6,6 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/rendering.dart';
 import 'package:pdfrx/pdfrx.dart';
 import 'package:uuid/uuid.dart';
+import '../brushes/brush_preset.dart';
+import '../brushes/brush_tip_cache.dart';
 import '../models/ai_mode.dart';
 import '../models/memory_item.dart';
 import '../models/stroke.dart';
@@ -16,6 +18,9 @@ import '../services/memory_service.dart';
 import '../services/page_stroke_manager.dart';
 import '../theme/inkmind_theme.dart';
 import '../widgets/ai_sidebar.dart';
+import '../widgets/brush_library_sheet.dart';
+import '../widgets/canvas_brush_sliders.dart';
+import '../widgets/color_picker_dialog.dart';
 import '../widgets/floating_ink_toolbar.dart';
 import '../widgets/ink_overlay.dart';
 import '../widgets/library_view.dart';
@@ -48,11 +53,14 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   int _indexedPages = 0;
   int _memoryCount = 0;
 
-  // Tool states (on iPadOS, stylusOnlyMode defaults ON so Apple Pencil writes
-  // while fingers naturally scroll & pinch-zoom PDF pages).
+  // Tool & Procreate-style brush states (pen/art brush and highlighter keep independent settings)
   InkTool _activeTool = InkTool.pen;
+  ActiveBrushSettings _brushSettings =
+      ActiveBrushSettings.fromPreset(BrushCatalog.byId('technical_pen'));
+  ActiveBrushSettings _highlighterSettings =
+      ActiveBrushSettings.fromPreset(BrushCatalog.byId('highlighter'));
+  EraserMode _eraserMode = EraserMode.wholeStroke;
   Color _activeColor = FloatingInkToolbar.palette.first.$2;
-  double _strokeWidthRatio = 0.0038;
   bool _stylusOnlyMode = InkOverlay.defaultStylusOnly;
   bool _showAiSidebar = true;
   bool _showLibraryHome = true;
@@ -64,6 +72,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    unawaited(BrushTipCache.instance.ensureLoaded());
     _strokeManager = PageStrokeManager(
       onChanged: () {
         if (mounted) setState(() {});
@@ -680,7 +689,13 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
                               _strokeManager.strokesForPage(page.pageNumber),
                           activeTool: _activeTool,
                           activeColor: _activeColor,
-                          strokeWidthRatio: _strokeWidthRatio,
+                          strokeWidthRatio: _activeTool == InkTool.highlighter
+                              ? _highlighterSettings.widthRatio
+                              : _brushSettings.widthRatio,
+                          brushSettings: _activeTool == InkTool.highlighter
+                              ? _highlighterSettings
+                              : _brushSettings,
+                          eraserMode: _eraserMode,
                           stylusOnlyMode: _stylusOnlyMode,
                           onStrokesChanged: (updated) => _strokeManager
                               .updatePageStrokes(page.pageNumber, updated),
@@ -693,7 +708,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             ),
           ),
 
-          // Floating Swiss Ink Dock anchored cleanly at top-center
+          // Floating Studio Ink Dock anchored cleanly at top-center
           Positioned(
             top: InkMindSpace.sm,
             left: InkMindSpace.sm,
@@ -701,20 +716,85 @@ class _WorkspaceScreenState extends State<WorkspaceScreen>
             child: Center(
               child: FloatingInkToolbar(
                 activeTool: _activeTool,
+                brushSettings: _brushSettings,
+                eraserMode: _eraserMode,
                 activeColor: _activeColor,
-                strokeWidthRatio: _strokeWidthRatio,
+                strokeWidthRatio: _activeTool == InkTool.highlighter
+                    ? _highlighterSettings.widthRatio
+                    : _brushSettings.widthRatio,
                 stylusOnlyMode: _stylusOnlyMode,
                 canUndo: _strokeManager.canUndo(_currentPage),
                 canRedo: _strokeManager.canRedo(_currentPage),
                 onToolChanged: (t) => setState(() => _activeTool = t),
+                onOpenBrushLibrary: () => showBrushLibraryDialog(
+                  context: context,
+                  initialSettings: _activeTool == InkTool.highlighter
+                      ? _highlighterSettings
+                      : _brushSettings,
+                  activeColor: _activeColor,
+                  onChanged: (next) => setState(() {
+                    if (next.preset.isHighlighter) {
+                      _highlighterSettings = next;
+                      _activeTool = InkTool.highlighter;
+                    } else {
+                      _brushSettings = next;
+                      _activeTool = InkTool.pen;
+                    }
+                  }),
+                ),
+                onEraserModeChanged: (m) => setState(() => _eraserMode = m),
                 onColorChanged: (col) => setState(() => _activeColor = col),
-                onWidthChanged: (w) => setState(() => _strokeWidthRatio = w),
+                onOpenColorPicker: () => showStudioColorPickerDialog(
+                  context: context,
+                  initialColor: _activeColor,
+                  onColorSelected: (col) => setState(() => _activeColor = col),
+                ),
+                onWidthChanged: (w) => setState(() {
+                  if (_activeTool == InkTool.highlighter) {
+                    _highlighterSettings =
+                        _highlighterSettings.copyWith(widthRatio: w);
+                  } else {
+                    _brushSettings = _brushSettings.copyWith(widthRatio: w);
+                  }
+                }),
                 onStylusOnlyChanged: (v) => setState(() => _stylusOnlyMode = v),
                 onUndo: () => _strokeManager.undo(_currentPage),
                 onRedo: () => _strokeManager.redo(_currentPage),
               ),
             ),
           ),
+
+          // Procreate-inspired left-edge vertical Size & Opacity sliders
+          if (_activeTool == InkTool.pen || _activeTool == InkTool.highlighter)
+            Positioned(
+              left: InkMindSpace.sm,
+              top: 72,
+              bottom: 24,
+              child: Center(
+                child: CanvasBrushSliders(
+                  settings: _activeTool == InkTool.highlighter
+                      ? _highlighterSettings
+                      : _brushSettings,
+                  activeColor: _activeColor,
+                  onWidthChanged: (w) => setState(() {
+                    if (_activeTool == InkTool.highlighter) {
+                      _highlighterSettings =
+                          _highlighterSettings.copyWith(widthRatio: w);
+                    } else {
+                      _brushSettings = _brushSettings.copyWith(widthRatio: w);
+                    }
+                  }),
+                  onOpacityChanged: (o) => setState(() {
+                    if (_activeTool == InkTool.highlighter) {
+                      _highlighterSettings =
+                          _highlighterSettings.copyWith(opacity: o);
+                    } else {
+                      _brushSettings = _brushSettings.copyWith(opacity: o);
+                    }
+                  }),
+                ),
+              ),
+            ),
         ],
       ),
     );

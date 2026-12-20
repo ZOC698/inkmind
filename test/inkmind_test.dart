@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:io';
+import 'dart:ui' as ui;
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:inkmind/brushes/brush_engine.dart';
+import 'package:inkmind/brushes/brush_preset.dart';
 import 'package:inkmind/models/ai_mode.dart';
 import 'package:inkmind/models/layer.dart';
 import 'package:inkmind/models/memory_item.dart';
@@ -19,6 +22,9 @@ import 'package:inkmind/services/secret_storage.dart';
 import 'package:inkmind/theme/inkmind_theme.dart';
 import 'package:inkmind/widgets/ai_reasoning_stage.dart';
 import 'package:inkmind/widgets/ai_sidebar.dart';
+import 'package:inkmind/widgets/brush_library_sheet.dart';
+import 'package:inkmind/widgets/canvas_brush_sliders.dart';
+import 'package:inkmind/widgets/color_picker_dialog.dart';
 import 'package:inkmind/widgets/floating_ink_toolbar.dart';
 import 'package:inkmind/widgets/frosted_folder_stack.dart';
 import 'package:inkmind/widgets/ink_overlay.dart';
@@ -1161,6 +1167,195 @@ void main() {
       await tester.tap(find.text('磨砂工作室'));
       await tester.pump();
       expect(InkMindThemeController.instance.skin.value, InkMindSkin.atelier);
+    });
+  });
+
+  group('Procreate-grade Brush Engine, Library, Color Picker & Smart Eraser', () {
+    test('renders all 12 curated brush presets & preserves legacy stroke JSON compatibility',
+        () {
+      expect(BrushCatalog.presets.length, 12);
+
+      final recorder = ui.PictureRecorder();
+      final canvas = Canvas(recorder);
+      for (final preset in BrushCatalog.presets) {
+        final preview = BrushEngine.buildPreviewStroke(
+          preset: preset,
+          color: const Color(0xFF2563EB),
+        );
+        BrushEngine.renderStroke(
+          canvas,
+          const Size(400, 120),
+          preview,
+          isComplete: true,
+        );
+
+        final roundTrip = InkStroke.fromJson(preview.toJson());
+        expect(roundTrip.brushId, preset.id);
+        expect(roundTrip.opacity, closeTo(preset.defaultOpacity, 1e-6));
+      }
+      recorder.endRecording().dispose();
+
+      // Legacy v0.2 JSON without brushId / opacity still decodes cleanly.
+      final legacy = InkStroke.fromJson({
+        'id': 'legacy-1',
+        'tool': 'highlighter',
+        'color': 0xFFFACC15,
+        'widthRatio': 0.015,
+        'points': [
+          {'x': 0.1, 'y': 0.2, 'p': 0.5},
+          {'x': 0.8, 'y': 0.2, 'p': 0.5},
+        ],
+      });
+      expect(legacy.brushId, 'highlighter');
+      expect(legacy.opacity, closeTo(0.36, 1e-6));
+    });
+
+    testWidgets('segment-distance eraser hits long straight stroke midpoints and respects highlighterOnly mode',
+        (tester) async {
+      final longPenStroke = InkStroke(
+        id: 'long-pen',
+        tool: InkTool.pen,
+        brushId: 'technical_pen',
+        colorValue: 0xFF18181B,
+        widthRatio: 0.004,
+        points: const [
+          NormalizedPoint(x: 0.1, y: 0.5),
+          NormalizedPoint(x: 0.9, y: 0.5),
+        ],
+      );
+      final hlStroke = InkStroke(
+        id: 'hl-1',
+        tool: InkTool.highlighter,
+        brushId: 'highlighter',
+        colorValue: 0xFFEAB308,
+        widthRatio: 0.018,
+        opacity: 0.36,
+        points: const [
+          NormalizedPoint(x: 0.1, y: 0.5),
+          NormalizedPoint(x: 0.9, y: 0.5),
+        ],
+      );
+
+      List<InkStroke> strokes = [longPenStroke, hlStroke];
+      EraserMode mode = EraserMode.highlighterOnly;
+      late StateSetter outerSetState;
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: Center(
+              child: StatefulBuilder(
+                builder: (_, setState) {
+                  outerSetState = setState;
+                  return SizedBox(
+                    width: 400,
+                    height: 400,
+                    child: InkOverlay(
+                      strokes: strokes,
+                      activeTool: InkTool.eraser,
+                      eraserMode: mode,
+                      activeColor: const Color(0xFF18181B),
+                      strokeWidthRatio: 0.004,
+                      onStrokesChanged: (updated) {
+                        setState(() => strokes = updated);
+                      },
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      );
+
+      final topLeft = tester.getTopLeft(find.byType(InkOverlay));
+      // Tap midpoint (0.5, 0.5) far from endpoints (0.1, 0.5) & (0.9, 0.5)
+      // In highlighterOnly mode, only hlStroke is erased; longPenStroke survives.
+      await tester.tapAt(topLeft + const Offset(200, 200));
+      await tester.pump();
+      expect(strokes.map((s) => s.id), ['long-pen']);
+
+      // Switch to wholeStroke mode and tap midpoint -> longPenStroke is erased via segment distance!
+      outerSetState(() => mode = EraserMode.wholeStroke);
+      await tester.pump();
+      await tester.tapAt(topLeft + const Offset(200, 200));
+      await tester.pump();
+      expect(strokes, isEmpty);
+    });
+
+    testWidgets('BrushLibraryDialog selects 6B Pencil & tunes Studio sliders, and ColorPicker picks palette swatch',
+        (tester) async {
+      ActiveBrushSettings active =
+          ActiveBrushSettings.fromPreset(BrushCatalog.byId('technical_pen'));
+      Color activeColor = const Color(0xFF18181B);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: InkMindTheme.light(InkMindSkin.atelier),
+          home: Scaffold(
+            body: Builder(
+              builder: (ctx) => Column(
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  ElevatedButton(
+                    onPressed: () => showBrushLibraryDialog(
+                      context: ctx,
+                      initialSettings: active,
+                      activeColor: activeColor,
+                      onChanged: (next) => active = next,
+                    ),
+                    child: const Text('打开笔刷库'),
+                  ),
+                  ElevatedButton(
+                    onPressed: () => showStudioColorPickerDialog(
+                      context: ctx,
+                      initialColor: activeColor,
+                      onColorSelected: (col) => activeColor = col,
+                    ),
+                    child: const Text('打开调色盘'),
+                  ),
+                  CanvasBrushSliders(
+                    settings: active,
+                    activeColor: activeColor,
+                    onWidthChanged: (_) {},
+                    onOpacityChanged: (_) {},
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      );
+
+      // Open Brush Library -> switch to 素描与质感 -> select 6B 素描铅笔
+      await tester.tap(find.text('打开笔刷库'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('精工钢笔'), findsWidgets);
+
+      await tester.tap(find.text('素描与质感'));
+      await tester.pump();
+      expect(find.text('6B 素描铅笔'), findsOneWidget);
+
+      await tester.tap(find.text('6B 素描铅笔'));
+      await tester.pump();
+      expect(active.brushId, 'pencil_6b');
+
+      // Switch to 笔刷精调 tab
+      await tester.tap(find.text('笔刷精调'));
+      await tester.pump();
+      expect(find.text('纸纹颗粒质感'), findsOneWidget);
+
+      await tester.tap(find.byIcon(Icons.close_rounded));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // Open Studio Color Picker
+      await tester.tap(find.text('打开调色盘'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('水彩莫兰迪'), findsOneWidget);
+      expect(find.text('暗夜霓虹高亮'), findsOneWidget);
     });
   });
 }
